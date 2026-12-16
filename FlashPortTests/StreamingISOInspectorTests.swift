@@ -3,6 +3,28 @@ import XCTest
 @testable import FlashPort
 
 final class StreamingISOInspectorTests: XCTestCase {
+    private final class ProgressRecorder: @unchecked Sendable {
+        struct Event: Equatable, Sendable {
+            let bytesRead: UInt64
+            let totalBytes: UInt64?
+        }
+
+        private let lock = NSLock()
+        private var recordedEvents: [Event] = []
+
+        func record(bytesRead: UInt64, totalBytes: UInt64?) {
+            lock.lock()
+            recordedEvents.append(Event(bytesRead: bytesRead, totalBytes: totalBytes))
+            lock.unlock()
+        }
+
+        var events: [Event] {
+            lock.lock()
+            defer { lock.unlock() }
+            return recordedEvents
+        }
+    }
+
     private final class MockChunkReader: ByteChunkReading {
         let expectedByteCount: UInt64?
         private let totalStreamBytes: UInt64
@@ -114,7 +136,7 @@ final class StreamingISOInspectorTests: XCTestCase {
         let reader = MockChunkReader(data: data)
         let token = InspectionCancellationToken()
 
-        var progressEvents: [UInt64] = []
+        let progressEvents = ProgressRecorder()
         let report = StreamingISOInspector.inspect(
             reader: reader,
             filename: "abc.iso",
@@ -122,7 +144,7 @@ final class StreamingISOInspectorTests: XCTestCase {
             cancellation: token,
             chunkSize: 1
         ) { bytesRead, _ in
-            progressEvents.append(bytesRead)
+            progressEvents.record(bytesRead: bytesRead, totalBytes: nil)
         }
 
         XCTAssertEqual(report.outcome, .completed)
@@ -131,7 +153,7 @@ final class StreamingISOInspectorTests: XCTestCase {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         )
         XCTAssertEqual(report.bytesRead, 3)
-        XCTAssertEqual(progressEvents, [0, 1, 2, 3])
+        XCTAssertEqual(progressEvents.events.map(\.bytesRead), [0, 1, 2, 3])
         XCTAssertTrue(reader.isClosed)
     }
 
@@ -140,7 +162,7 @@ final class StreamingISOInspectorTests: XCTestCase {
         let reader = MockChunkReader(logicalByteCount: logicalBytes, fillByte: 0x5A)
         let token = InspectionCancellationToken()
 
-        var reportedTotals: [UInt64] = []
+        let reportedTotals = ProgressRecorder()
         let report = StreamingISOInspector.inspect(
             reader: reader,
             filename: "large.iso",
@@ -148,8 +170,7 @@ final class StreamingISOInspectorTests: XCTestCase {
             cancellation: token,
             chunkSize: 524_288
         ) { bytesRead, totalBytes in
-            XCTAssertEqual(totalBytes, logicalBytes)
-            reportedTotals.append(bytesRead)
+            reportedTotals.record(bytesRead: bytesRead, totalBytes: totalBytes)
         }
 
         // Compute expected SHA-256 independently
@@ -163,8 +184,9 @@ final class StreamingISOInspectorTests: XCTestCase {
         XCTAssertEqual(report.outcome, .completed)
         XCTAssertEqual(report.bytesRead, logicalBytes)
         XCTAssertEqual(report.sha256Hex, expectedHex)
-        XCTAssertEqual(reportedTotals.first, 0)
-        XCTAssertEqual(reportedTotals.last, logicalBytes)
+        XCTAssertTrue(reportedTotals.events.allSatisfy { $0.totalBytes == logicalBytes })
+        XCTAssertEqual(reportedTotals.events.first?.bytesRead, 0)
+        XCTAssertEqual(reportedTotals.events.last?.bytesRead, logicalBytes)
         XCTAssertEqual(report.structuralReport?.inspectedHeaderBytes, ISOStructureParser.recommendedHeaderWindowBytes)
         XCTAssertTrue(reader.isClosed)
     }
@@ -352,7 +374,7 @@ final class StreamingISOInspectorTests: XCTestCase {
         }
 
         let payload = PayloadGenerator.makeDeterministicPayload(byteCount: 16_384)
-        var progressReads: [UInt64] = []
+        let progressReads = ProgressRecorder()
 
         let report = StreamingISOInspector.inspect(
             reader: UnknownSizeReader(payload: payload),
@@ -361,14 +383,14 @@ final class StreamingISOInspectorTests: XCTestCase {
             cancellation: InspectionCancellationToken(),
             chunkSize: 4096
         ) { bytesRead, totalBytes in
-            XCTAssertNil(totalBytes)
-            progressReads.append(bytesRead)
+            progressReads.record(bytesRead: bytesRead, totalBytes: totalBytes)
         }
 
         XCTAssertEqual(report.outcome, .completed)
         XCTAssertEqual(report.bytesRead, 16_384)
-        XCTAssertEqual(progressReads.first, 0)
-        XCTAssertEqual(progressReads.last, 16_384)
+        XCTAssertTrue(progressReads.events.allSatisfy { $0.totalBytes == nil })
+        XCTAssertEqual(progressReads.events.first?.bytesRead, 0)
+        XCTAssertEqual(progressReads.events.last?.bytesRead, 16_384)
     }
 
     func testOversizedChunkFromReaderFailsWithoutPublishingDigest() {
@@ -397,5 +419,24 @@ final class StreamingISOInspectorTests: XCTestCase {
         XCTAssertNil(report.sha256Hex)
         XCTAssertTrue(report.errorDescription?.contains("exceeding requested chunk limit") == true)
         XCTAssertTrue(reader.isClosed)
+    }
+
+    private func writeUInt16LE(_ value: UInt16, into data: inout Data, at offset: Int) {
+        data[offset] = UInt8(value & 0xFF)
+        data[offset + 1] = UInt8((value >> 8) & 0xFF)
+    }
+
+    private func writeUInt32LE(_ value: UInt32, into data: inout Data, at offset: Int) {
+        data[offset] = UInt8(value & 0xFF)
+        data[offset + 1] = UInt8((value >> 8) & 0xFF)
+        data[offset + 2] = UInt8((value >> 16) & 0xFF)
+        data[offset + 3] = UInt8((value >> 24) & 0xFF)
+    }
+
+    private func writeUInt32BE(_ value: UInt32, into data: inout Data, at offset: Int) {
+        data[offset] = UInt8((value >> 24) & 0xFF)
+        data[offset + 1] = UInt8((value >> 16) & 0xFF)
+        data[offset + 2] = UInt8((value >> 8) & 0xFF)
+        data[offset + 3] = UInt8(value & 0xFF)
     }
 }
