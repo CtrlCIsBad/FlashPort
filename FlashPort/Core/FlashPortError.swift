@@ -16,6 +16,12 @@ enum FlashPortError: LocalizedError, Equatable, Sendable {
     case deleteFailed(reason: String)
     case unsafeDeleteTarget(filename: String)
     case noTestFileToDelete
+    case unsupportedFileType(filename: String, detail: String)
+    case emptyFile(filename: String)
+    case fileReadFailed(reason: String)
+    case incompleteRead(expected: UInt64, actual: UInt64)
+    case inspectionCancelled
+    case providerUnavailable(reason: String)
 
     var errorDescription: String? {
         switch self {
@@ -45,6 +51,18 @@ enum FlashPortError: LocalizedError, Equatable, Sendable {
             return "Refused to delete \"\(filename)\" because it does not match a FlashPort M0 test file inside the selected destination."
         case .noTestFileToDelete:
             return "There is no generated M0 test file to delete."
+        case .unsupportedFileType(let filename, let detail):
+            return "Unsupported file \"\(filename)\": \(detail)"
+        case .emptyFile(let filename):
+            return "The selected file \"\(filename)\" is empty (0 bytes) and cannot be a valid ISO image."
+        case .fileReadFailed(let reason):
+            return "Failed to read the selected ISO file: \(reason)"
+        case .incompleteRead(let expected, let actual):
+            return "Incomplete read: expected \(expected) bytes, but read \(actual) bytes before EOF."
+        case .inspectionCancelled:
+            return "ISO inspection was cancelled before completion."
+        case .providerUnavailable(let reason):
+            return "The file provider is offline, unavailable, or unable to materialize this file: \(reason)"
         }
     }
 
@@ -60,6 +78,10 @@ enum FlashPortError: LocalizedError, Equatable, Sendable {
 
         if nsError.domain == NSCocoaErrorDomain {
             switch nsError.code {
+            case NSUserCancelledError where operation == "inspection":
+                return .inspectionCancelled
+            case NSUbiquitousFileUnavailableError where operation == "inspection":
+                return .providerUnavailable(reason: detail)
             case NSFileNoSuchFileError, NSFileReadNoSuchFileError:
                 return .destinationUnavailable(reason: detail)
             case NSFileReadNoPermissionError, NSFileWriteNoPermissionError:

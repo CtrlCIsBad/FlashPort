@@ -7,6 +7,12 @@ struct ContentView: View {
         NavigationStack {
             List {
                 brandingSection
+                isoSelectionSection
+                if let isoReport = viewModel.isoReport {
+                    isoResultSection(report: isoReport)
+                } else if let isoError = viewModel.isoError {
+                    isoErrorSection(message: isoError)
+                }
                 destinationSection
                 executionSection
                 if let report = viewModel.report {
@@ -19,16 +25,6 @@ struct ContentView: View {
             }
             .listStyle(.insetGrouped)
             .navigationTitle("FlashPort")
-            .sheet(isPresented: $viewModel.isShowingFolderPicker) {
-                FolderPicker(
-                    onSelect: { url in
-                        viewModel.handlePickedFolder(url)
-                    },
-                    onCancel: {
-                        viewModel.handlePickerCancelled()
-                    }
-                )
-            }
             .alert("Delete Generated Test File?", isPresented: $viewModel.isShowingDeleteConfirmation) {
                 Button("Delete", role: .destructive) {
                     viewModel.confirmDeleteGeneratedTestFile()
@@ -42,6 +38,8 @@ struct ContentView: View {
         }
     }
 
+    // MARK: - Header
+
     private var brandingSection: some View {
         Section {
             HStack(spacing: 12) {
@@ -51,23 +49,223 @@ struct ContentView: View {
                     .frame(width: 40, height: 40)
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("FlashPort — Milestone M0")
+                    Text("FlashPort — M0 & M1")
                         .font(.headline)
-                    Text("Native iOS USB Storage Proof of Feasibility")
+                    Text("USB Access & Read-Only ISO Inspection")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
             }
             .padding(.vertical, 4)
 
-            Text("Verifies that iOS can obtain user-authorized access to an external USB folder, write a deterministic 1 MiB test file without overwriting existing files, read it back, and confirm byte count and SHA-256 integrity.")
+            Text("Inspect an ISO image read-only from Files (metadata, streamed SHA-256, and basic header structures) or run the M0 external USB write/readback verification.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         }
     }
 
+    // MARK: - M1: ISO Selection & Read-Only Inspection
+
+    private var isoSelectionSection: some View {
+        Section("M1: ISO Selection & Read-Only Inspection") {
+            Button {
+                viewModel.openISOFilePicker()
+            } label: {
+                Label("Select ISO Image", systemImage: "opticaldisc")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .disabled(!viewModel.canSelectISO)
+            .sheet(isPresented: $viewModel.isShowingISOFilePicker) {
+                ISOFilePicker(
+                    onSelect: { url in
+                        viewModel.handlePickedISO(url)
+                    },
+                    onCancel: {
+                        viewModel.handleISOPickerCancelled()
+                    }
+                )
+            }
+
+            if let metadata = viewModel.selectedISOMetadata {
+                detailRow("Selected ISO", value: metadata.filename)
+
+                if let exactBytes = metadata.exactByteCount {
+                    detailRow("File Size", value: formatByteCount(exactBytes))
+                } else {
+                    detailRow("File Size", value: "Pending file provider")
+                }
+
+                if let provider = metadata.providerLabel {
+                    detailRow("Source Location", value: provider)
+                }
+            } else {
+                Text("Opens a .iso file in place without duplicating it. Files are never modified.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+
+            isoProgressView
+
+            if viewModel.isoStage.isRunning {
+                Button(role: .destructive) {
+                    viewModel.cancelISOInspection()
+                } label: {
+                    Label("Cancel Inspection", systemImage: "xmark.circle")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            } else if viewModel.canRetryISOInspection {
+                Button {
+                    viewModel.retryISOInspection()
+                } label: {
+                    Label("Retry Inspection", systemImage: "arrow.clockwise")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var isoProgressView: some View {
+        switch viewModel.isoStage {
+        case .idle:
+            EmptyView()
+        case .validatingSelection, .waitingForProvider:
+            HStack(spacing: 10) {
+                ProgressView()
+                    .controlSize(.small)
+                Text(viewModel.isoStage.statusText)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        case .inspecting(let bytesRead, let totalBytes):
+            VStack(alignment: .leading, spacing: 6) {
+                if let totalBytes, totalBytes > 0 {
+                    ProgressView(value: Double(bytesRead), total: Double(totalBytes))
+                    Text("\(viewModel.isoStage.statusText) — \(formatByteCount(bytesRead)) of \(formatByteCount(totalBytes))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("\(viewModel.isoStage.statusText) — \(formatByteCount(bytesRead)) read")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.vertical, 2)
+        case .complete:
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+                Text(viewModel.isoStage.statusText)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        case .cancelled:
+            HStack(spacing: 8) {
+                Image(systemName: "slash.circle.fill")
+                    .foregroundStyle(.orange)
+                Text(viewModel.isoStage.statusText)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        case .failed:
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.red)
+                Text(viewModel.isoStage.statusText)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func isoResultSection(report: ISOInspectionReport) -> some View {
+        Section("M1: Inspection Findings") {
+            detailRow("Bytes Read", value: formatByteCount(report.bytesRead))
+
+            if report.outcome == .completed, let sha256 = report.sha256Hex {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Full-File SHA-256")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(sha256)
+                        .font(.caption.monospaced())
+                        .textSelection(.enabled)
+                    Text("Identifier for the bytes read; compare against a trusted reference checksum to verify authenticity.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 2)
+            }
+
+            if let errorDescription = report.errorDescription {
+                Text(errorDescription)
+                    .font(.footnote)
+                    .foregroundStyle(report.outcome == .cancelled ? .orange : .red)
+                    .textSelection(.enabled)
+            }
+
+            if let structure = report.structuralReport {
+                detailRow("Structural Classification", value: structure.overallStatus.displayTitle)
+
+                ForEach(structure.findings) { finding in
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text(finding.kind.displayName)
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            Text(finding.status.label)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(colorForFinding(finding.status))
+                        }
+                        Text(finding.summary)
+                            .font(.footnote)
+                        ForEach(finding.details, id: \.self) { detail in
+                            Text("• \(detail)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                        Text(finding.limitationNote)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 3)
+                }
+            }
+
+            if !report.warnings.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Warnings")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.orange)
+                    ForEach(report.warnings, id: \.self) { warning in
+                        Text("• \(warning)")
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                            .textSelection(.enabled)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        }
+    }
+
+    private func isoErrorSection(message: String) -> some View {
+        Section("M1: Inspection Error") {
+            Text(message)
+                .font(.footnote)
+                .foregroundStyle(.red)
+                .textSelection(.enabled)
+        }
+    }
+
+    // MARK: - M0: USB Access Proof of Feasibility
+
     private var destinationSection: some View {
-        Section("1. External USB Destination") {
+        Section("M0: External USB Destination") {
             Button {
                 viewModel.openFolderPicker()
             } label: {
@@ -75,6 +273,16 @@ struct ContentView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .disabled(viewModel.stage.isRunning)
+            .sheet(isPresented: $viewModel.isShowingFolderPicker) {
+                FolderPicker(
+                    onSelect: { url in
+                        viewModel.handlePickedFolder(url)
+                    },
+                    onCancel: {
+                        viewModel.handlePickerCancelled()
+                    }
+                )
+            }
 
             if let destination = viewModel.selectedDestination {
                 LabeledContent("Selected Destination", value: destination.displayName)
@@ -98,7 +306,7 @@ struct ContentView: View {
     }
 
     private var executionSection: some View {
-        Section("2. USB Access & Integrity Test") {
+        Section("M0: USB Access & Integrity Test") {
             Button {
                 viewModel.runUSBAccessTest()
             } label: {
@@ -121,7 +329,7 @@ struct ContentView: View {
     }
 
     private func resultSummarySection(report: StorageTestReport) -> some View {
-        Section("3. Test Result") {
+        Section("M0: Test Result") {
             HStack {
                 Label(
                     report.passed ? "PASS" : "FAIL",
@@ -148,7 +356,7 @@ struct ContentView: View {
     }
 
     private func technicalDetailsSection(report: StorageTestReport) -> some View {
-        Section("Technical Details") {
+        Section("M0: Technical Details") {
             detailRow("Destination Name", value: report.destinationName)
             detailRow("Generated Filename", value: report.generatedFilename)
             detailRow("Original File Size", value: formatByteCount(report.originalByteCount))
@@ -168,7 +376,7 @@ struct ContentView: View {
     }
 
     private func cleanupSection(report: StorageTestReport) -> some View {
-        Section("Cleanup (Explicit User Action)") {
+        Section("M0: Cleanup (Explicit User Action)") {
             Button(role: .destructive) {
                 viewModel.requestDeleteGeneratedTestFile()
             } label: {
@@ -191,7 +399,7 @@ struct ContentView: View {
     }
 
     private func errorSection(message: String) -> some View {
-        Section("Error") {
+        Section("M0: Error") {
             Text(message)
                 .font(.footnote)
                 .foregroundStyle(.red)
@@ -211,8 +419,23 @@ struct ContentView: View {
         .padding(.vertical, 2)
     }
 
+    private func colorForFinding(_ status: ISOStructureFinding.FindingStatus) -> Color {
+        switch status {
+        case .recognized: return .green
+        case .incomplete: return .orange
+        case .malformedOrTruncated: return .red
+        }
+    }
+
     private func formatByteCount(_ count: Int) -> String {
-        let formattedBytes = ByteCountFormatter.string(fromByteCount: Int64(count), countStyle: .binary)
+        formatByteCount(UInt64(max(0, count)))
+    }
+
+    private func formatByteCount(_ count: UInt64) -> String {
+        let formattedBytes = ByteCountFormatter.string(
+            fromByteCount: Int64(min(count, UInt64(Int64.max))),
+            countStyle: .binary
+        )
         return "\(count) bytes (\(formattedBytes))"
     }
 }

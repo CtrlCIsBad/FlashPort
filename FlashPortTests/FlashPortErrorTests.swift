@@ -33,4 +33,17 @@ final class FlashPortErrorTests: XCTestCase {
         let mapped = FlashPortError.mapSystemError(original, operation: "read")
         XCTAssertEqual(mapped, original)
     }
+
+    func testMapsProviderAndCancellationErrorsOnlyForInspection() {
+        let cancelled = NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError)
+        XCTAssertEqual(FlashPortError.mapSystemError(cancelled, operation: "inspection"), .inspectionCancelled)
+        guard case .readbackFailed = FlashPortError.mapSystemError(cancelled, operation: "read") else {
+            return XCTFail("M0 read errors should retain the M0 readback error mapping")
+        }
+
+        let unavailable = NSError(domain: NSCocoaErrorDomain, code: NSUbiquitousFileUnavailableError)
+        guard case .providerUnavailable = FlashPortError.mapSystemError(unavailable, operation: "inspection") else {
+            return XCTFail("Expected providerUnavailable for ISO inspection")
+        }
+    }
 }

@@ -25,6 +25,14 @@
 		C00000000000000000000013 /* TestFilenameGeneratorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000013 /* TestFilenameGeneratorTests.swift */; };
 		C00000000000000000000014 /* FlashPortErrorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000014 /* FlashPortErrorTests.swift */; };
 		C00000000000000000000015 /* StorageRoundTripRunnerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000015 /* StorageRoundTripRunnerTests.swift */; };
+		C00000000000000000000016 /* ISOInspectionModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000016 /* ISOInspectionModels.swift */; };
+		C00000000000000000000017 /* ISOStructureParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000017 /* ISOStructureParser.swift */; };
+		C00000000000000000000018 /* StreamingISOInspector.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000018 /* StreamingISOInspector.swift */; };
+		C00000000000000000000019 /* ISOFilePicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000019 /* ISOFilePicker.swift */; };
+		C0000000000000000000001A /* ISOInspectionService.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0000000000000000000001A /* ISOInspectionService.swift */; };
+		C0000000000000000000001B /* ISOStructureParserTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0000000000000000000001B /* ISOStructureParserTests.swift */; };
+		C0000000000000000000001C /* StreamingISOInspectorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0000000000000000000001C /* StreamingISOInspectorTests.swift */; };
+		C0000000000000000000001D /* FlashPortViewModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0000000000000000000001D /* FlashPortViewModelTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -59,6 +67,14 @@
 		B00000000000000000000013 /* TestFilenameGeneratorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TestFilenameGeneratorTests.swift; sourceTree = "<group>"; };
 		B00000000000000000000014 /* FlashPortErrorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FlashPortErrorTests.swift; sourceTree = "<group>"; };
 		B00000000000000000000015 /* StorageRoundTripRunnerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StorageRoundTripRunnerTests.swift; sourceTree = "<group>"; };
+		B00000000000000000000016 /* ISOInspectionModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ISOInspectionModels.swift; sourceTree = "<group>"; };
+		B00000000000000000000017 /* ISOStructureParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ISOStructureParser.swift; sourceTree = "<group>"; };
+		B00000000000000000000018 /* StreamingISOInspector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamingISOInspector.swift; sourceTree = "<group>"; };
+		B00000000000000000000019 /* ISOFilePicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ISOFilePicker.swift; sourceTree = "<group>"; };
+		B0000000000000000000001A /* ISOInspectionService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ISOInspectionService.swift; sourceTree = "<group>"; };
+		B0000000000000000000001B /* ISOStructureParserTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ISOStructureParserTests.swift; sourceTree = "<group>"; };
+		B0000000000000000000001C /* StreamingISOInspectorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamingISOInspectorTests.swift; sourceTree = "<group>"; };
+		B0000000000000000000001D /* FlashPortViewModelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FlashPortViewModelTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -119,6 +135,9 @@
 				B00000000000000000000008 /* TestFilenameGenerator.swift */,
 				B00000000000000000000009 /* StorageTestModels.swift */,
 				B0000000000000000000000A /* StorageRoundTripRunner.swift */,
+				B00000000000000000000016 /* ISOInspectionModels.swift */,
+				B00000000000000000000017 /* ISOStructureParser.swift */,
+				B00000000000000000000018 /* StreamingISOInspector.swift */,
 			);
 			path = Core;
 			sourceTree = "<group>";
@@ -129,6 +148,8 @@
 				B0000000000000000000000B /* FolderPicker.swift */,
 				B0000000000000000000000C /* SecurityScopedFolderAccess.swift */,
 				B0000000000000000000000D /* CoordinatedFileAccessor.swift */,
+				B00000000000000000000019 /* ISOFilePicker.swift */,
+				B0000000000000000000001A /* ISOInspectionService.swift */,
 			);
 			path = Services;
 			sourceTree = "<group>";
@@ -165,6 +186,9 @@
 				B00000000000000000000013 /* TestFilenameGeneratorTests.swift */,
 				B00000000000000000000014 /* FlashPortErrorTests.swift */,
 				B00000000000000000000015 /* StorageRoundTripRunnerTests.swift */,
+				B0000000000000000000001B /* ISOStructureParserTests.swift */,
+				B0000000000000000000001C /* StreamingISOInspectorTests.swift */,
+				B0000000000000000000001D /* FlashPortViewModelTests.swift */,
 			);
 			path = FlashPortTests;
 			sourceTree = "<group>";
@@ -289,6 +313,11 @@
 				C0000000000000000000000D /* CoordinatedFileAccessor.swift in Sources */,
 				C0000000000000000000000E /* FlashPortViewModel.swift in Sources */,
 				C0000000000000000000000F /* ContentView.swift in Sources */,
+				C00000000000000000000016 /* ISOInspectionModels.swift in Sources */,
+				C00000000000000000000017 /* ISOStructureParser.swift in Sources */,
+				C00000000000000000000018 /* StreamingISOInspector.swift in Sources */,
+				C00000000000000000000019 /* ISOFilePicker.swift in Sources */,
+				C0000000000000000000001A /* ISOInspectionService.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -301,6 +330,9 @@
 				C00000000000000000000013 /* TestFilenameGeneratorTests.swift in Sources */,
 				C00000000000000000000014 /* FlashPortErrorTests.swift in Sources */,
 				C00000000000000000000015 /* StorageRoundTripRunnerTests.swift in Sources */,
+				C0000000000000000000001B /* ISOStructureParserTests.swift in Sources */,
+				C0000000000000000000001C /* StreamingISOInspectorTests.swift in Sources */,
+				C0000000000000000000001D /* FlashPortViewModelTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
