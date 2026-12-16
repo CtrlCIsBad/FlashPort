@@ -1,0 +1,200 @@
+name: iOS Build and Test (M0)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    name: Build Simulator, Run Unit Tests, and Build Unsigned Device Artifact
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode version explicitly and print toolchain info
+        run: |
+          set -euo pipefail
+          echo "Installed Xcode bundles:"
+          ls -d /Applications/Xcode*.app
+
+          TARGET_XCODE="/Applications/Xcode_16.4.app"
+          if [ ! -d "$TARGET_XCODE" ]; then
+            TARGET_XCODE="/Applications/Xcode.app"
+          fi
+
+          if [ ! -d "$TARGET_XCODE" ]; then
+            echo "::error::No Xcode installation found in /Applications."
+            exit 1
+          fi
+
+          echo "Selecting Xcode: $TARGET_XCODE"
+          sudo xcode-select -s "$TARGET_XCODE/Contents/Developer"
+
+          xcodebuild -version
+          swift --version
+
+      - name: Discover available iOS Simulator destination
+        id: sim
+        run: |
+          set -euo pipefail
+          mkdir -p build/logs
+          xcrun simctl list devices available | tee build/logs/available-simulators.log
+
+          SIM_INFO=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          candidates = []
+          for runtime, devices in sorted(data.get("devices", {}).items(), reverse=True):
+              if "iOS" not in runtime:
+                  continue
+              for d in devices:
+                  if d.get("isAvailable"):
+                      candidates.append((d.get("name", ""), d.get("udid", ""), runtime))
+          for preferred in ("iPhone 16 Plus", "iPhone 16", "iPhone 15"):
+              for name, udid, runtime in candidates:
+                  if name == preferred:
+                      print(f"{udid}|{name}|{runtime}")
+                      sys.exit(0)
+          for name, udid, runtime in candidates:
+              if "iPhone" in name:
+                  print(f"{udid}|{name}|{runtime}")
+                  sys.exit(0)
+          sys.exit(1)
+          ')
+
+          SIM_ID="${SIM_INFO%%|*}"
+          if [ -z "$SIM_ID" ]; then
+            echo "::error::No available iPhone Simulator found."
+            exit 1
+          fi
+
+          echo "Selected simulator: $SIM_INFO"
+          echo "udid=$SIM_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Build for iOS Simulator (build-for-testing)
+        run: |
+          set -o pipefail
+          mkdir -p build/logs build/DerivedData
+          xcodebuild build-for-testing \
+            -project FlashPort.xcodeproj \
+            -scheme FlashPort \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee build/logs/xcodebuild-simulator-build.log
+
+      - name: Run unit tests on iOS Simulator
+        run: |
+          set -o pipefail
+          mkdir -p build/logs
+          rm -rf build/TestResults.xcresult
+          xcodebuild test-without-building \
+            -project FlashPort.xcodeproj \
+            -scheme FlashPort \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
+            -derivedDataPath build/DerivedData \
+            -resultBundlePath build/TestResults.xcresult \
+            2>&1 | tee build/logs/xcodebuild-simulator-test.log
+
+      - name: Build unsigned iOS device app (iphoneos Release)
+        run: |
+          set -o pipefail
+          mkdir -p build/logs build/DerivedData build/Artifacts
+          xcodebuild build \
+            -project FlashPort.xcodeproj \
+            -scheme FlashPort \
+            -sdk iphoneos \
+            -configuration Release \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            2>&1 | tee build/logs/xcodebuild-device-unsigned-build.log
+
+      - name: Package and verify unsigned IPA structure
+        run: |
+          set -euo pipefail
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/FlashPort.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "::error::Expected application bundle not found at $APP_PATH"
+            exit 1
+          fi
+
+          PLIST_PATH="$APP_PATH/Info.plist"
+          if [ ! -f "$PLIST_PATH" ]; then
+            echo "::error::Missing Info.plist inside $APP_PATH"
+            exit 1
+          fi
+
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$PLIST_PATH")
+          EXEC_NAME=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$PLIST_PATH")
+          echo "Bundle ID: $BUNDLE_ID"
+          echo "Executable: $EXEC_NAME"
+
+          if [ "$BUNDLE_ID" != "com.flashport.app" ]; then
+            echo "::error::Unexpected CFBundleIdentifier '$BUNDLE_ID' (expected 'com.flashport.app')."
+            exit 1
+          fi
+
+          if [ "$EXEC_NAME" != "FlashPort" ] || [ ! -x "$APP_PATH/$EXEC_NAME" ]; then
+            echo "::error::Expected executable '$APP_PATH/FlashPort' missing or not executable."
+            exit 1
+          fi
+
+          file "$APP_PATH/$EXEC_NAME" | tee build/logs/device-binary-arch.log
+
+          if [ -d "$APP_PATH/_CodeSignature" ]; then
+            echo "::error::Found unexpected _CodeSignature directory; expected an unsigned bundle."
+            exit 1
+          fi
+
+          rm -rf build/packaging
+          mkdir -p build/packaging/Payload
+          cp -R "$APP_PATH" build/packaging/Payload/FlashPort.app
+
+          IPA_PATH="$PWD/build/Artifacts/FlashPort-Unsigned.ipa"
+          rm -f "$IPA_PATH"
+          (cd build/packaging && zip -r "$IPA_PATH" Payload)
+          rm -rf build/packaging
+
+          unzip -l "$IPA_PATH" | tee build/logs/unsigned-ipa-contents.log
+          grep -q "Payload/FlashPort.app/Info.plist" build/logs/unsigned-ipa-contents.log
+          grep -q "Payload/FlashPort.app/FlashPort" build/logs/unsigned-ipa-contents.log
+
+          {
+            echo "### FlashPort M0 Build Output"
+            echo "- Artifact: \`FlashPort-Unsigned.ipa\` (**unsigned** device build; **not** directly installable without external signing and provisioning)."
+            echo "- Bundle Identifier: \`$BUNDLE_ID\`"
+            echo "- Executable: \`Payload/FlashPort.app/$EXEC_NAME\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload build and test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flashport-m0-logs
+          path: |
+            build/logs/
+            build/TestResults.xcresult/
+          if-no-files-found: warn
+
+      - name: Upload unsigned device IPA artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flashport-m0-unsigned-ipa
+          path: build/Artifacts/FlashPort-Unsigned.ipa
+          if-no-files-found: error
+
+      - name: Upload simulator app artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flashport-m0-simulator-app
+          path: build/DerivedData/Build/Products/Debug-iphonesimulator/FlashPort.app
+          if-no-files-found: error
