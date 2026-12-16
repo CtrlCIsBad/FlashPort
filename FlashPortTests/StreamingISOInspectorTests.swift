@@ -426,6 +426,11 @@ final class StreamingISOInspectorTests: XCTestCase {
         data[offset + 1] = UInt8((value >> 8) & 0xFF)
     }
 
+    private func writeUInt16BE(_ value: UInt16, into data: inout Data, at offset: Int) {
+        data[offset] = UInt8((value >> 8) & 0xFF)
+        data[offset + 1] = UInt8(value & 0xFF)
+    }
+
     private func writeUInt32LE(_ value: UInt32, into data: inout Data, at offset: Int) {
         data[offset] = UInt8(value & 0xFF)
         data[offset + 1] = UInt8((value >> 8) & 0xFF)
