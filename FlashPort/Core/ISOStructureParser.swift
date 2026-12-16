@@ -148,6 +148,10 @@ enum ISOStructureParser {
             let version = bytes[offset + 6]
 
             if stdId == "CD001" {
+                if sawISO9660Terminator {
+                    isoMalformedReason = "ISO 9660 descriptor found after the Volume Descriptor Set Terminator."
+                    break
+                }
                 sawISODescriptor = true
                 guard version == 1 else {
                     isoMalformedReason = "Unsupported ISO 9660 descriptor version (\(version)) at offset \(offset)."
@@ -201,9 +205,6 @@ enum ISOStructureParser {
             }
 
             sectorIndex += 1
-            if sawISO9660Terminator {
-                break
-            }
         }
 
         if sawISODescriptor && !sawISO9660PVD && sawISO9660Terminator && isoMalformedReason == nil {

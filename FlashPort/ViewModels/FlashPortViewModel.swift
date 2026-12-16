@@ -17,6 +17,19 @@ private actor ISOSelectionValidationQueue {
     }
 }
 
+@MainActor
+private final class StorageTestStageReporter {
+    private let update: @MainActor (StorageTestStage) -> Void
+
+    init(update: @escaping @MainActor (StorageTestStage) -> Void) {
+        self.update = update
+    }
+
+    func report(_ stage: StorageTestStage) {
+        update(stage)
+    }
+}
+
 /// Coordinates FlashPort M0 USB verification and M1 read-only ISO inspection
 /// for the SwiftUI presentation layer.
 @MainActor
@@ -116,15 +129,16 @@ final class FlashPortViewModel: ObservableObject {
         stage = .checkingDestination
 
         let runner = self.runner
+        let stageReporter = StorageTestStageReporter { [weak self] newStage in
+            self?.stage = newStage
+        }
         Task { [weak self] in
             let result = await Task.detached(priority: .userInitiated) {
                 await runner.runTest(
                     in: destination.url,
                     destinationName: destination.displayName
-                ) { [weak self] newStage in
-                    await MainActor.run {
-                        self?.stage = newStage
-                    }
+                ) { newStage in
+                    await stageReporter.report(newStage)
                 }
             }.value
 

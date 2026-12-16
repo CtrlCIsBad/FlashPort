@@ -287,6 +287,10 @@ final class StreamingISOInspectorTests: XCTestCase {
         isoBytes[32_768] = 1
         isoBytes.replaceSubrange(32_769..<32_774, with: Data("CD001".utf8))
         isoBytes[32_774] = 1
+        var volumeIdentifier = Data(repeating: 0x20, count: 32)
+        let volumeIdentifierText = Data("FLASHPORT_TEST".utf8)
+        volumeIdentifier.replaceSubrange(0..<volumeIdentifierText.count, with: volumeIdentifierText)
+        isoBytes.replaceSubrange(32_808..<32_840, with: volumeIdentifier)
         // Volume space size = 20 blocks (LSB + MSB)
         isoBytes[32_768 + 80] = 20
         isoBytes[32_768 + 87] = 20
@@ -300,6 +304,8 @@ final class StreamingISOInspectorTests: XCTestCase {
         isoBytes[32_768 + 129] = 0x08
         isoBytes[32_768 + 130] = 0x08
         isoBytes[32_768 + 131] = 0x00
+        writeUInt32LE(10, into: &isoBytes, at: 32_768 + 132)
+        writeUInt32BE(10, into: &isoBytes, at: 32_768 + 136)
         // Root directory record minimum length + File Structure Version
         isoBytes[32_768 + 156] = 34
         writeUInt32LE(1, into: &isoBytes, at: 32_768 + 158)

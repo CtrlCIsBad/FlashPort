@@ -38,6 +38,18 @@ final class ISOStructureParserTests: XCTestCase {
         XCTAssertEqual(report.findings.first { $0.kind == .udf }?.status, .recognized)
     }
 
+    func testISO9660DescriptorAfterTerminatorRemainsMalformed() {
+        var image = Data(count: 40_960)
+        writeISO9660PVD(into: &image, at: 32_768, volumeID: "AFTER_TERM", systemID: "", spaceBlocks: 20, blockSize: 2048)
+        writeISO9660Terminator(into: &image, at: 34_816)
+        image[36_864] = 2
+        image.replaceSubrange(36_865..<36_870, with: Data("CD001".utf8))
+        image[36_870] = 1
+
+        let report = ISOStructureParser.parse(headerData: image, totalByteCount: UInt64(image.count))
+        XCTAssertEqual(report.findings.first { $0.kind == .iso9660 }?.status, .malformedOrTruncated)
+    }
+
     func testElToritoCatalogCanBeReadOutsideCapturedHeaderWindow() {
         // Test remote Boot Catalog beyond scanned header window using bootCatalogReader
         var header = Data(count: 40_960)
@@ -485,7 +497,7 @@ final class ISOStructureParserTests: XCTestCase {
         catalog[29] = UInt8((checksum >> 8) & 0xFF)
         catalog[32] = bootIndicator
         catalog[38] = 4 // Number of 512-byte virtual sectors to load
-        writeUInt32LE(1, into: &catalog, at: 42) // Load RBA
+        writeUInt32LE(1, into: &catalog, at: 40) // Load RBA
         return catalog
     }
 
