@@ -161,7 +161,7 @@ jobs:
             exit 1
           fi
 
-          lipo -verify_arch arm64 "$DEVICE_APP/$EXEC_NAME"
+          lipo "$DEVICE_APP/$EXEC_NAME" -verify_arch arm64
 
           if [ -d "$DEVICE_APP/_CodeSignature" ]; then
             echo "::error::The device app unexpectedly contains _CodeSignature."
