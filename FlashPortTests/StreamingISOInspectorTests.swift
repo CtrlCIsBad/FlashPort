@@ -215,13 +215,9 @@ final class StreamingISOInspectorTests: XCTestCase {
         var reportsPackage = false
         var iCloudStatusUnavailable = false
 
-        func fileTypeValues(for url: URL) throws -> URLResourceValues {
+        func fileTypeValues(for url: URL) throws -> ISOFileTypeMetadata {
             if reportsPackage {
-                var values = URLResourceValues()
-                values.isDirectory = false
-                values.isPackage = true
-                values.isRegularFile = false
-                return values
+                return ISOFileTypeMetadata(isDirectory: false, isPackage: true, isRegularFile: false)
             }
             if fileTypeMetadataUnavailable {
                 throw NSError(
@@ -231,7 +227,7 @@ final class StreamingISOInspectorTests: XCTestCase {
                 )
             }
             if fileTypeStatusUnavailable {
-                return URLResourceValues()
+                return ISOFileTypeMetadata()
             }
             return try SystemISOFileMetadataReader().fileTypeValues(for: url)
         }

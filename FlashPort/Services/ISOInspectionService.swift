@@ -87,18 +87,35 @@ protocol ISOFileDownloading: Sendable {
 }
 
 protocol ISOFileMetadataReading: Sendable {
-    func fileTypeValues(for url: URL) throws -> URLResourceValues
+    func fileTypeValues(for url: URL) throws -> ISOFileTypeMetadata
     func iCloudValues(for url: URL) throws -> URLResourceValues
     func volumeValues(for url: URL) throws -> URLResourceValues
 }
 
+struct ISOFileTypeMetadata: Sendable {
+    let isDirectory: Bool?
+    let isPackage: Bool?
+    let isRegularFile: Bool?
+
+    init(isDirectory: Bool? = nil, isPackage: Bool? = nil, isRegularFile: Bool? = nil) {
+        self.isDirectory = isDirectory
+        self.isPackage = isPackage
+        self.isRegularFile = isRegularFile
+    }
+}
+
 struct SystemISOFileMetadataReader: ISOFileMetadataReading {
-    func fileTypeValues(for url: URL) throws -> URLResourceValues {
-        try url.resourceValues(forKeys: [
+    func fileTypeValues(for url: URL) throws -> ISOFileTypeMetadata {
+        let values = try url.resourceValues(forKeys: [
             .isDirectoryKey,
             .isPackageKey,
             .isRegularFileKey
         ])
+        return ISOFileTypeMetadata(
+            isDirectory: values.isDirectory,
+            isPackage: values.isPackage,
+            isRegularFile: values.isRegularFile
+        )
     }
 
     func iCloudValues(for url: URL) throws -> URLResourceValues {
@@ -287,7 +304,7 @@ struct SystemISOInspectionService: ISOInspecting {
                     Self.logNSError("validation FileHandle read probe failed", error: error, urls: [url, coordinatedURL])
                 }
 
-                let fileTypeValues: URLResourceValues?
+                let fileTypeValues: ISOFileTypeMetadata?
                 do {
                     fileTypeValues = try metadataReader.fileTypeValues(for: coordinatedURL)
                 } catch {
