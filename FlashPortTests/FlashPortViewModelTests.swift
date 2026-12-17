@@ -122,7 +122,8 @@ final class FlashPortViewModelTests: XCTestCase {
         await fulfillment(of: [firstValidationStarted], timeout: 2.0)
 
         // User picks a newer ISO before first validation completes
-        viewModel.handlePickedISO(URL(fileURLWithPath: "/tmp/second.iso"))
+        let secondURL = URL(fileURLWithPath: "/tmp/second.iso")
+        viewModel.handlePickedISO(secondURL)
         XCTAssertEqual(viewModel.isoStage, .validatingSelection)
         try await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertEqual(validationProbe.maxConcurrentCalls, 1)
@@ -138,6 +139,7 @@ final class FlashPortViewModelTests: XCTestCase {
         XCTAssertTrue(validationProbe.ranOffMainThread)
         XCTAssertEqual(validationProbe.maxConcurrentCalls, 1)
         XCTAssertEqual(viewModel.selectedISOMetadata?.filename, "second.iso")
+        XCTAssertEqual(viewModel.selectedISOMetadata?.url, secondURL)
         XCTAssertEqual(viewModel.isoReport?.filename, "second.iso")
         XCTAssertEqual(viewModel.isoStage, .complete)
     }

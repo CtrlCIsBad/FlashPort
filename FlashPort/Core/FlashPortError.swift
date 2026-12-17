@@ -5,6 +5,7 @@ import Foundation
 enum FlashPortError: LocalizedError, Equatable, Sendable {
     case noDestinationSelected
     case securityScopeAccessDenied(folderName: String)
+    case isoSecurityScopeAccessDenied(filename: String)
     case destinationUnavailable(reason: String)
     case destinationNotDirectory
     case fileAlreadyExists(filename: String)
@@ -29,6 +30,8 @@ enum FlashPortError: LocalizedError, Equatable, Sendable {
             return "No destination folder is selected. Tap \"Select USB Drive Folder\" first."
         case .securityScopeAccessDenied(let folderName):
             return "iOS denied security-scoped access to \"\(folderName)\". Permission may have been revoked or the USB drive was disconnected. Please re-select the folder."
+        case .isoSecurityScopeAccessDenied(let filename):
+            return "Could not obtain permission to read the selected ISO \"\(filename)\". Re-select it in Files and check that its storage provider is available."
         case .destinationUnavailable(let reason):
             return "The selected folder is unavailable (USB drive may be disconnected or unmounted): \(reason)"
         case .destinationNotDirectory:
@@ -83,7 +86,12 @@ enum FlashPortError: LocalizedError, Equatable, Sendable {
             case NSUbiquitousFileUnavailableError where operation == "inspection":
                 return .providerUnavailable(reason: detail)
             case NSFileNoSuchFileError, NSFileReadNoSuchFileError:
+                if operation == "inspection" {
+                    return .fileReadFailed(reason: detail)
+                }
                 return .destinationUnavailable(reason: detail)
+            case NSFileReadNoPermissionError where operation == "inspection":
+                return .fileReadFailed(reason: "Read permission was denied by the file provider: \(detail)")
             case NSFileReadNoPermissionError, NSFileWriteNoPermissionError:
                 return .securityScopeAccessDenied(folderName: operation)
             case NSFileWriteFileExistsError:
@@ -96,8 +104,14 @@ enum FlashPortError: LocalizedError, Equatable, Sendable {
         if nsError.domain == NSPOSIXErrorDomain {
             switch nsError.code {
             case Int(ENOENT), Int(ENXIO), Int(EIO):
+                if operation == "inspection" {
+                    return .fileReadFailed(reason: detail)
+                }
                 return .destinationUnavailable(reason: detail)
             case Int(EACCES), Int(EPERM):
+                if operation == "inspection" {
+                    return .fileReadFailed(reason: "Read permission was denied by the file provider: \(detail)")
+                }
                 return .securityScopeAccessDenied(folderName: operation)
             case Int(EEXIST):
                 return .fileAlreadyExists(filename: operation)

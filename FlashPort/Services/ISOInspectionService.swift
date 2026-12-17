@@ -12,6 +12,64 @@ protocol ISOInspecting: Sendable {
     ) -> ISOInspectionReport
 }
 
+protocol ISOFileCoordinating: Sendable {
+    func coordinateReadingItem(at url: URL, accessor: (URL) -> Void) -> NSError?
+    func cancel()
+}
+
+protocol ISOFileDownloading: Sendable {
+    func requestDownload(at url: URL) throws
+    func downloadState(at url: URL) throws -> ISOCloudDownloadState
+}
+
+enum ISOCloudDownloadState: Equatable, Sendable {
+    case notDownloaded
+    case downloaded
+    case current
+    case failed(String)
+    case unavailable
+}
+
+private struct SystemISOFileDownloader: ISOFileDownloading {
+    func requestDownload(at url: URL) throws {
+        try FileManager.default.startDownloadingUbiquitousItem(at: url)
+    }
+
+    func downloadState(at url: URL) throws -> ISOCloudDownloadState {
+        var refreshedURL = url
+        refreshedURL.removeCachedResourceValue(forKey: .ubiquitousItemDownloadingStatusKey)
+        refreshedURL.removeCachedResourceValue(forKey: .ubiquitousItemDownloadingErrorKey)
+        let values = try refreshedURL.resourceValues(forKeys: [
+            .ubiquitousItemDownloadingStatusKey,
+            .ubiquitousItemDownloadingErrorKey
+        ])
+        if let error = values.ubiquitousItemDownloadingError {
+            return .failed("\(error.localizedDescription) (\(error.domain) code \(error.code))")
+        }
+        guard let status = values.ubiquitousItemDownloadingStatus else { return .unavailable }
+        switch status {
+        case .notDownloaded: return .notDownloaded
+        case .downloaded: return .downloaded
+        case .current: return .current
+        default: return .unavailable
+        }
+    }
+}
+
+private final class SystemISOFileCoordinator: ISOFileCoordinating, @unchecked Sendable {
+    private let coordinator = NSFileCoordinator(filePresenter: nil)
+
+    func coordinateReadingItem(at url: URL, accessor: (URL) -> Void) -> NSError? {
+        var error: NSError?
+        coordinator.coordinate(readingItemAt: url, options: [], error: &error, byAccessor: accessor)
+        return error
+    }
+
+    func cancel() {
+        coordinator.cancel()
+    }
+}
+
 /// Chunked `FileHandle` reader keeping peak memory bounded while streaming multi-gigabyte ISOs.
 final class FileHandleChunkReader: ByteChunkReading {
     private let handle: FileHandle
@@ -50,16 +108,30 @@ final class FileHandleChunkReader: ByteChunkReading {
 /// Production implementation of `ISOInspecting` using public Foundation and UniformTypeIdentifiers APIs.
 struct SystemISOInspectionService: ISOInspecting {
     private let securityAccess: SecurityScopedAccessing
+    private let coordinatorFactory: @Sendable () -> ISOFileCoordinating
+    private let fileDownloader: ISOFileDownloading
+    private let cloudDownloadTimeout: TimeInterval
+    private let cloudDownloadPollInterval: TimeInterval
 
-    init(securityAccess: SecurityScopedAccessing = SystemSecurityScopedAccess()) {
+    init(
+        securityAccess: SecurityScopedAccessing = SystemSecurityScopedAccess(),
+        coordinatorFactory: @escaping @Sendable () -> ISOFileCoordinating = { SystemISOFileCoordinator() },
+        fileDownloader: ISOFileDownloading = SystemISOFileDownloader(),
+        cloudDownloadTimeout: TimeInterval = 30 * 60,
+        cloudDownloadPollInterval: TimeInterval = 0.25
+    ) {
         self.securityAccess = securityAccess
+        self.coordinatorFactory = coordinatorFactory
+        self.fileDownloader = fileDownloader
+        self.cloudDownloadTimeout = max(0, cloudDownloadTimeout)
+        self.cloudDownloadPollInterval = max(0.01, cloudDownloadPollInterval)
     }
 
     func validateSelectedISO(at url: URL) throws -> ISOSelectedFileMetadata {
         let fallbackFilename = url.lastPathComponent.isEmpty ? "Selected File" : url.lastPathComponent
 
         guard securityAccess.startAccessing(url) else {
-            throw FlashPortError.securityScopeAccessDenied(folderName: fallbackFilename)
+            throw FlashPortError.isoSecurityScopeAccessDenied(filename: fallbackFilename)
         }
         defer { securityAccess.stopAccessing(url) }
 
@@ -105,7 +177,10 @@ struct SystemISOInspectionService: ISOInspecting {
         }
 
         let isCloudBacked = values.isUbiquitousItem == true
-        let requiresDownload = isCloudBacked && values.ubiquitousItemDownloadingStatus == .notDownloaded
+        let requiresDownload = Self.requiresDownload(
+            isCloudBacked: isCloudBacked,
+            status: values.ubiquitousItemDownloadingStatus
+        )
 
         let exactByteCount: UInt64? = {
             if let size = values.fileSize, size >= 0 {
@@ -142,7 +217,7 @@ struct SystemISOInspectionService: ISOInspecting {
         onStageChange: @escaping @Sendable (ISOInspectionStage) -> Void
     ) -> ISOInspectionReport {
         guard securityAccess.startAccessing(metadata.url) else {
-            let error = FlashPortError.securityScopeAccessDenied(folderName: metadata.filename)
+            let error = FlashPortError.isoSecurityScopeAccessDenied(filename: metadata.filename)
             onStageChange(.failed)
             return ISOInspectionReport(
                 filename: metadata.filename,
@@ -175,7 +250,7 @@ struct SystemISOInspectionService: ISOInspecting {
 
         onStageChange(.waitingForProvider)
 
-        let coordinator = NSFileCoordinator(filePresenter: nil)
+        let coordinator = coordinatorFactory()
         cancellation.setCancelHandler {
             coordinator.cancel()
         }
@@ -183,10 +258,71 @@ struct SystemISOInspectionService: ISOInspecting {
             cancellation.setCancelHandler(nil)
         }
 
-        var coordinatorError: NSError?
         var report: ISOInspectionReport?
 
-        coordinator.coordinate(readingItemAt: metadata.url, options: [], error: &coordinatorError) { coordinatedURL in
+        if metadata.isCloudBacked {
+            do {
+                guard try ensureCloudFileAvailable(at: metadata.url, cancellation: cancellation) else {
+                    onStageChange(.cancelled)
+                    return ISOInspectionReport(
+                        filename: metadata.filename,
+                        providerLabel: metadata.providerLabel,
+                        expectedByteCount: metadata.exactByteCount,
+                        bytesRead: 0,
+                        sha256Hex: nil,
+                        structuralReport: nil,
+                        outcome: .cancelled,
+                        errorDescription: FlashPortError.inspectionCancelled.localizedDescription,
+                        warnings: []
+                    )
+                }
+            } catch {
+                if cancellation.isCancelled {
+                    onStageChange(.cancelled)
+                    return ISOInspectionReport(
+                        filename: metadata.filename,
+                        providerLabel: metadata.providerLabel,
+                        expectedByteCount: metadata.exactByteCount,
+                        bytesRead: 0,
+                        sha256Hex: nil,
+                        structuralReport: nil,
+                        outcome: .cancelled,
+                        errorDescription: FlashPortError.inspectionCancelled.localizedDescription,
+                        warnings: []
+                    )
+                }
+                let mapped = FlashPortError.mapSystemError(error, operation: "inspection")
+                onStageChange(.failed)
+                return ISOInspectionReport(
+                    filename: metadata.filename,
+                    providerLabel: metadata.providerLabel,
+                    expectedByteCount: metadata.exactByteCount,
+                    bytesRead: 0,
+                    sha256Hex: nil,
+                    structuralReport: nil,
+                    outcome: .failed,
+                    errorDescription: mapped.localizedDescription,
+                    warnings: []
+                )
+            }
+        }
+
+        if cancellation.isCancelled {
+            onStageChange(.cancelled)
+            return ISOInspectionReport(
+                filename: metadata.filename,
+                providerLabel: metadata.providerLabel,
+                expectedByteCount: metadata.exactByteCount,
+                bytesRead: 0,
+                sha256Hex: nil,
+                structuralReport: nil,
+                outcome: .cancelled,
+                errorDescription: FlashPortError.inspectionCancelled.localizedDescription,
+                warnings: []
+            )
+        }
+
+        let coordinatorError = coordinator.coordinateReadingItem(at: metadata.url) { coordinatedURL in
             if cancellation.isCancelled {
                 report = ISOInspectionReport(
                     filename: metadata.filename,
@@ -302,5 +438,68 @@ struct SystemISOInspectionService: ISOInspecting {
             return UInt64(size)
         }
         return nil
+    }
+
+    private func waitForCloudDownload(
+        at url: URL,
+        cancellation: InspectionCancellationToken
+    ) throws -> Bool {
+        let deadline = ProcessInfo.processInfo.systemUptime + cloudDownloadTimeout
+        while true {
+            if cancellation.isCancelled { return false }
+
+            let state = try fileDownloader.downloadState(at: url)
+            if cancellation.isCancelled { return false }
+
+            switch state {
+            case .downloaded, .current:
+                return true
+            case .failed(let reason):
+                throw FlashPortError.providerUnavailable(reason: "iCloud download failed: \(reason)")
+            case .unavailable:
+                throw FlashPortError.providerUnavailable(
+                    reason: "The file provider did not report an iCloud download status for the selected ISO."
+                )
+            case .notDownloaded:
+                break
+            }
+
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0 else {
+                throw FlashPortError.providerUnavailable(
+                    reason: "Timed out waiting for the selected ISO to finish downloading from iCloud."
+                )
+            }
+            Thread.sleep(forTimeInterval: min(cloudDownloadPollInterval, remaining))
+        }
+    }
+
+    static func requiresDownload(
+        isCloudBacked: Bool,
+        status: URLUbiquitousItemDownloadingStatus?
+    ) -> Bool {
+        guard isCloudBacked else { return false }
+        return status != .downloaded && status != .current
+    }
+
+    private func ensureCloudFileAvailable(
+        at url: URL,
+        cancellation: InspectionCancellationToken
+    ) throws -> Bool {
+        if cancellation.isCancelled { return false }
+
+        switch try fileDownloader.downloadState(at: url) {
+        case .downloaded, .current:
+            return !cancellation.isCancelled
+        case .notDownloaded:
+            try fileDownloader.requestDownload(at: url)
+            return try waitForCloudDownload(at: url, cancellation: cancellation)
+        case .failed(let reason):
+            throw FlashPortError.providerUnavailable(reason: "iCloud download failed: \(reason)")
+        case .unavailable:
+            throw FlashPortError.providerUnavailable(
+                reason: "The file provider did not report the selected ISO's current iCloud download status."
+            )
+        }
     }
 }
