@@ -86,6 +86,45 @@ protocol ISOFileDownloading: Sendable {
     func downloadState(at url: URL) throws -> ISOCloudDownloadState
 }
 
+protocol ISOFileMetadataReading: Sendable {
+    func essentialValues(for url: URL) throws -> URLResourceValues
+    func iCloudValues(for url: URL) throws -> URLResourceValues
+    func volumeValues(for url: URL) throws -> URLResourceValues
+}
+
+struct SystemISOFileMetadataReader: ISOFileMetadataReading {
+    func essentialValues(for url: URL) throws -> URLResourceValues {
+        try url.resourceValues(forKeys: [
+            .localizedNameKey,
+            .isDirectoryKey,
+            .isPackageKey,
+            .isRegularFileKey,
+            .contentTypeKey,
+            .fileSizeKey
+        ])
+    }
+
+    func iCloudValues(for url: URL) throws -> URLResourceValues {
+        try url.resourceValues(forKeys: [
+            .isUbiquitousItemKey,
+            .ubiquitousItemDownloadingStatusKey
+        ])
+    }
+
+    func volumeValues(for url: URL) throws -> URLResourceValues {
+        try url.resourceValues(forKeys: [
+            .volumeLocalizedNameKey,
+            .volumeIsRemovableKey
+        ])
+    }
+}
+
+private struct CoordinatedISOResourceValues {
+    let essential: URLResourceValues
+    let iCloud: URLResourceValues?
+    let volume: URLResourceValues?
+}
+
 enum ISOCloudDownloadState: Equatable, Sendable {
     case notDownloaded
     case downloaded
@@ -174,6 +213,7 @@ struct SystemISOInspectionService: ISOInspecting {
     private let securityAccess: SecurityScopedAccessing
     private let coordinatorFactory: @Sendable () -> ISOFileCoordinating
     private let fileDownloader: ISOFileDownloading
+    private let metadataReader: ISOFileMetadataReading
     private let cloudDownloadTimeout: TimeInterval
     private let cloudDownloadPollInterval: TimeInterval
 
@@ -181,12 +221,14 @@ struct SystemISOInspectionService: ISOInspecting {
         securityAccess: SecurityScopedAccessing = SystemSecurityScopedAccess(),
         coordinatorFactory: @escaping @Sendable () -> ISOFileCoordinating = { SystemISOFileCoordinator() },
         fileDownloader: ISOFileDownloading = SystemISOFileDownloader(),
+        metadataReader: ISOFileMetadataReading = SystemISOFileMetadataReader(),
         cloudDownloadTimeout: TimeInterval = 30 * 60,
         cloudDownloadPollInterval: TimeInterval = 0.25
     ) {
         self.securityAccess = securityAccess
         self.coordinatorFactory = coordinatorFactory
         self.fileDownloader = fileDownloader
+        self.metadataReader = metadataReader
         self.cloudDownloadTimeout = max(0, cloudDownloadTimeout)
         self.cloudDownloadPollInterval = max(0.01, cloudDownloadPollInterval)
     }
@@ -204,21 +246,8 @@ struct SystemISOInspectionService: ISOInspecting {
         }
         defer { securityAccess.stopAccessing(url) }
 
-        let keys: Set<URLResourceKey> = [
-            .localizedNameKey,
-            .isDirectoryKey,
-            .isPackageKey,
-            .isRegularFileKey,
-            .contentTypeKey,
-            .fileSizeKey,
-            .isUbiquitousItemKey,
-            .ubiquitousItemDownloadingStatusKey,
-            .volumeLocalizedNameKey,
-            .volumeIsRemovableKey
-        ]
-
         var coordinatedURLForDiagnostics: URL?
-        var metadataResult: Result<URLResourceValues, Error>?
+        var metadataResult: Result<CoordinatedISOResourceValues, Error>?
         let coordinator = coordinatorFactory()
 
         Self.emitDiagnostic("[ISOInspection] before validation coordinateReadingItem")
@@ -226,14 +255,36 @@ struct SystemISOInspectionService: ISOInspecting {
             coordinatedURLForDiagnostics = coordinatedURL
             Self.emitDiagnostic("[ISOInspection] validation coordination accessor entered=true")
             Self.logURL("validation coordinated URL", coordinatedURL)
-            Self.emitDiagnostic("[ISOInspection] before validation resourceValues")
+            Self.emitDiagnostic("[ISOInspection] before essential validation resourceValues")
             do {
-                metadataResult = .success(try coordinatedURL.resourceValues(forKeys: keys))
-                Self.emitDiagnostic("[ISOInspection] after validation resourceValues succeeded")
+                let essentialValues = try metadataReader.essentialValues(for: coordinatedURL)
+                Self.emitDiagnostic("[ISOInspection] after essential validation resourceValues succeeded")
+
+                let iCloudValues: URLResourceValues?
+                do {
+                    iCloudValues = try metadataReader.iCloudValues(for: coordinatedURL)
+                } catch {
+                    iCloudValues = nil
+                    Self.logNSError("optional iCloud metadata unavailable during validation", error: error, urls: [url, coordinatedURL])
+                }
+
+                let volumeValues: URLResourceValues?
+                do {
+                    volumeValues = try metadataReader.volumeValues(for: coordinatedURL)
+                } catch {
+                    volumeValues = nil
+                    Self.logNSError("optional volume metadata unavailable during validation", error: error, urls: [url, coordinatedURL])
+                }
+
+                metadataResult = .success(CoordinatedISOResourceValues(
+                    essential: essentialValues,
+                    iCloud: iCloudValues,
+                    volume: volumeValues
+                ))
             } catch {
                 metadataResult = .failure(error)
                 Self.logNSError(
-                    "validation resourceValues failed",
+                    "essential validation resourceValues failed",
                     error: error,
                     urls: [url, coordinatedURL]
                 )
@@ -258,12 +309,15 @@ struct SystemISOInspectionService: ISOInspecting {
             throw error
         }
 
-        let values: URLResourceValues
+        let resourceValues: CoordinatedISOResourceValues
         do {
-            values = try metadataResult.get()
+            resourceValues = try metadataResult.get()
         } catch {
             throw FlashPortError.mapSystemError(error, operation: "inspection")
         }
+        let values = resourceValues.essential
+        let iCloudValues = resourceValues.iCloud
+        let volumeValues = resourceValues.volume
 
         let filename = (values.localizedName?.isEmpty == false ? values.localizedName : nil) ?? fallbackFilename
 
@@ -286,10 +340,10 @@ struct SystemISOInspectionService: ISOInspecting {
             )
         }
 
-        let isCloudBacked = values.isUbiquitousItem == true
+        let isCloudBacked = iCloudValues?.isUbiquitousItem == true
         let requiresDownload = Self.requiresDownload(
             isCloudBacked: isCloudBacked,
-            status: values.ubiquitousItemDownloadingStatus
+            status: iCloudValues?.ubiquitousItemDownloadingStatus
         )
 
         let exactByteCount: UInt64? = {
@@ -303,8 +357,8 @@ struct SystemISOInspectionService: ISOInspecting {
             if isCloudBacked {
                 return "iCloud Drive"
             }
-            if values.volumeIsRemovable == true,
-               let volumeName = values.volumeLocalizedName,
+            if volumeValues?.volumeIsRemovable == true,
+               let volumeName = volumeValues?.volumeLocalizedName,
                !volumeName.isEmpty {
                 return volumeName
             }

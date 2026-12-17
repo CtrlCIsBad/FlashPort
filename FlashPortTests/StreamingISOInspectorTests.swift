@@ -207,6 +207,37 @@ final class StreamingISOInspectorTests: XCTestCase {
         }
     }
 
+    private struct MockISOFileMetadataReader: ISOFileMetadataReading {
+        let iCloudMetadataUnavailable: Bool
+        let volumeMetadataUnavailable: Bool
+
+        func essentialValues(for url: URL) throws -> URLResourceValues {
+            try SystemISOFileMetadataReader().essentialValues(for: url)
+        }
+
+        func iCloudValues(for url: URL) throws -> URLResourceValues {
+            if iCloudMetadataUnavailable {
+                throw NSError(
+                    domain: NSCocoaErrorDomain,
+                    code: NSFileReadNoPermissionError,
+                    userInfo: [NSLocalizedDescriptionKey: "Optional iCloud metadata unavailable"]
+                )
+            }
+            return try SystemISOFileMetadataReader().iCloudValues(for: url)
+        }
+
+        func volumeValues(for url: URL) throws -> URLResourceValues {
+            if volumeMetadataUnavailable {
+                throw NSError(
+                    domain: NSCocoaErrorDomain,
+                    code: NSFileReadNoPermissionError,
+                    userInfo: [NSLocalizedDescriptionKey: "Optional volume metadata unavailable"]
+                )
+            }
+            return try SystemISOFileMetadataReader().volumeValues(for: url)
+        }
+    }
+
     func testStreamingSHA256MatchesKnownASCIIVectorAcrossTinyChunkBoundaries() {
         let data = Data("abc".utf8)
         let reader = MockChunkReader(data: data)
@@ -452,6 +483,76 @@ final class StreamingISOInspectorTests: XCTestCase {
         XCTAssertFalse(SystemISOInspectionService.requiresDownload(isCloudBacked: false, status: nil))
         XCTAssertFalse(SystemISOInspectionService.requiresDownload(isCloudBacked: true, status: .current))
         XCTAssertFalse(SystemISOInspectionService.requiresDownload(isCloudBacked: true, status: .downloaded))
+    }
+
+    func testValidationSucceedsWhenOptionalVolumeMetadataIsUnavailable() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FlashPortOptionalVolume-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let isoURL = tempDir.appendingPathComponent("volume-unavailable.iso")
+        let bytes = Data("valid local ISO selection".utf8)
+        try bytes.write(to: isoURL)
+
+        let service = SystemISOInspectionService(
+            securityAccess: MockSecurityAccess(),
+            metadataReader: MockISOFileMetadataReader(
+                iCloudMetadataUnavailable: false,
+                volumeMetadataUnavailable: true
+            )
+        )
+
+        let metadata = try service.validateSelectedISO(at: isoURL)
+
+        XCTAssertEqual(metadata.url, isoURL)
+        XCTAssertEqual(metadata.filename, isoURL.lastPathComponent)
+        XCTAssertEqual(metadata.exactByteCount, UInt64(bytes.count))
+        XCTAssertNil(metadata.providerLabel)
+    }
+
+    func testValidationSucceedsWhenOptionalICloudMetadataIsUnavailableForLocalISO() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FlashPortOptionalICloud-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let isoURL = tempDir.appendingPathComponent("icloud-unavailable.iso")
+        let bytes = Data("valid local ISO selection".utf8)
+        try bytes.write(to: isoURL)
+
+        let service = SystemISOInspectionService(
+            securityAccess: MockSecurityAccess(),
+            metadataReader: MockISOFileMetadataReader(
+                iCloudMetadataUnavailable: true,
+                volumeMetadataUnavailable: false
+            )
+        )
+
+        let metadata = try service.validateSelectedISO(at: isoURL)
+
+        XCTAssertEqual(metadata.url, isoURL)
+        XCTAssertEqual(metadata.exactByteCount, UInt64(bytes.count))
+        XCTAssertFalse(metadata.isCloudBacked)
+        XCTAssertFalse(metadata.requiresDownload)
+        XCTAssertNil(metadata.providerLabel)
+    }
+
+    func testValidationRejectsKnownDirectoryWithISOExtension() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FlashPortInvalidISOSelection-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let directoryURL = tempDir.appendingPathComponent("directory.iso", isDirectory: true)
+        try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+        let service = SystemISOInspectionService(securityAccess: MockSecurityAccess())
+
+        XCTAssertThrowsError(try service.validateSelectedISO(at: directoryURL)) { error in
+            guard case FlashPortError.unsupportedFileType = error else {
+                return XCTFail("Expected unsupportedFileType for a directory, got \(error)")
+            }
+        }
     }
 
     func testValidationReadsMetadataFromCoordinatedURLAndRetainsPickedURL() throws {
