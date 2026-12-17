@@ -217,13 +217,51 @@ struct SystemISOInspectionService: ISOInspecting {
             .volumeIsRemovableKey
         ]
 
+        var coordinatedURLForDiagnostics: URL?
+        var metadataResult: Result<URLResourceValues, Error>?
+        let coordinator = coordinatorFactory()
+
+        Self.emitDiagnostic("[ISOInspection] before validation coordinateReadingItem")
+        let coordinatorError = coordinator.coordinateReadingItem(at: url) { coordinatedURL in
+            coordinatedURLForDiagnostics = coordinatedURL
+            Self.emitDiagnostic("[ISOInspection] validation coordination accessor entered=true")
+            Self.logURL("validation coordinated URL", coordinatedURL)
+            Self.emitDiagnostic("[ISOInspection] before validation resourceValues")
+            do {
+                metadataResult = .success(try coordinatedURL.resourceValues(forKeys: keys))
+                Self.emitDiagnostic("[ISOInspection] after validation resourceValues succeeded")
+            } catch {
+                metadataResult = .failure(error)
+                Self.logNSError(
+                    "validation resourceValues failed",
+                    error: error,
+                    urls: [url, coordinatedURL]
+                )
+            }
+        }
+        Self.emitDiagnostic("[ISOInspection] after validation coordinateReadingItem")
+
+        if let coordinatorError {
+            Self.logNSError(
+                "validation NSFileCoordinator returned an error",
+                error: coordinatorError,
+                urls: [url, coordinatedURLForDiagnostics].compactMap { $0 }
+            )
+            throw FlashPortError.mapSystemError(coordinatorError, operation: "inspection")
+        }
+
+        guard let metadataResult else {
+            let error = FlashPortError.fileReadFailed(
+                reason: "File coordination completed without readable ISO metadata."
+            )
+            Self.emitDiagnostic("[ISOInspection] validation coordination completed without metadata")
+            throw error
+        }
+
         let values: URLResourceValues
         do {
-            Self.emitDiagnostic("[ISOInspection] before validation resourceValues")
-            values = try url.resourceValues(forKeys: keys)
-            Self.emitDiagnostic("[ISOInspection] after validation resourceValues succeeded")
+            values = try metadataResult.get()
         } catch {
-            Self.logNSError("validation resourceValues failed", error: error, urls: [url])
             throw FlashPortError.mapSystemError(error, operation: "inspection")
         }
 

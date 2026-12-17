@@ -142,17 +142,32 @@ final class StreamingISOInspectorTests: XCTestCase {
 
     private final class MockISOFileCoordinator: ISOFileCoordinating, @unchecked Sendable {
         let accessorURL: URL
+        let executesAccessor: Bool
+        let coordinationError: NSError?
         let onCoordinate: (URL) -> Void
+        let onAccessor: (URL) -> Void
 
-        init(accessorURL: URL, onCoordinate: @escaping (URL) -> Void) {
+        init(
+            accessorURL: URL,
+            executesAccessor: Bool = true,
+            coordinationError: NSError? = nil,
+            onCoordinate: @escaping (URL) -> Void,
+            onAccessor: @escaping (URL) -> Void = { _ in }
+        ) {
             self.accessorURL = accessorURL
+            self.executesAccessor = executesAccessor
+            self.coordinationError = coordinationError
             self.onCoordinate = onCoordinate
+            self.onAccessor = onAccessor
         }
 
         func coordinateReadingItem(at url: URL, accessor: (URL) -> Void) -> NSError? {
             onCoordinate(url)
-            accessor(accessorURL)
-            return nil
+            if executesAccessor {
+                onAccessor(accessorURL)
+                accessor(accessorURL)
+            }
+            return coordinationError
         }
 
         func cancel() {}
@@ -437,6 +452,107 @@ final class StreamingISOInspectorTests: XCTestCase {
         XCTAssertFalse(SystemISOInspectionService.requiresDownload(isCloudBacked: false, status: nil))
         XCTAssertFalse(SystemISOInspectionService.requiresDownload(isCloudBacked: true, status: .current))
         XCTAssertFalse(SystemISOInspectionService.requiresDownload(isCloudBacked: true, status: .downloaded))
+    }
+
+    func testValidationReadsMetadataFromCoordinatedURLAndRetainsPickedURL() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FlashPortValidationCoordination-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let pickedURL = tempDir.appendingPathComponent("picked.iso")
+        let coordinatedURL = tempDir.appendingPathComponent("coordinated.iso")
+        let pickedBytes = Data("picked".utf8)
+        let coordinatedBytes = Data("metadata from coordinated file".utf8)
+        try pickedBytes.write(to: pickedURL)
+        try coordinatedBytes.write(to: coordinatedURL)
+
+        let security = MockSecurityAccess()
+        var coordinatedInput: URL?
+        var wasScopedDuringCoordination = false
+        var accessorURL: URL?
+        var wasScopedDuringAccessor = false
+        let coordinator = MockISOFileCoordinator(
+            accessorURL: coordinatedURL,
+            onCoordinate: { url in
+                coordinatedInput = url
+                wasScopedDuringCoordination = security.isActive(pickedURL)
+            },
+            onAccessor: { url in
+                accessorURL = url
+                wasScopedDuringAccessor = security.isActive(pickedURL)
+            }
+        )
+        let service = SystemISOInspectionService(
+            securityAccess: security,
+            coordinatorFactory: { coordinator }
+        )
+
+        let metadata = try service.validateSelectedISO(at: pickedURL)
+
+        XCTAssertEqual(coordinatedInput, pickedURL)
+        XCTAssertEqual(accessorURL, coordinatedURL)
+        XCTAssertEqual(metadata.exactByteCount, UInt64(coordinatedBytes.count))
+        XCTAssertEqual(metadata.url, pickedURL)
+        XCTAssertTrue(wasScopedDuringCoordination)
+        XCTAssertTrue(wasScopedDuringAccessor)
+        XCTAssertEqual(security.startedURLs, [pickedURL])
+        XCTAssertEqual(security.stoppedURLs, [pickedURL])
+        XCTAssertFalse(security.isActive(pickedURL))
+    }
+
+    func testValidationMapsCoordinatorErrorAndReleasesSecurityScope() {
+        let pickedURL = URL(fileURLWithPath: "/provider/coordinator-error.iso")
+        let coordinationError = NSError(
+            domain: NSPOSIXErrorDomain,
+            code: Int(EIO),
+            userInfo: [NSLocalizedDescriptionKey: "coordinated metadata read failed"]
+        )
+        let security = MockSecurityAccess()
+        let coordinator = MockISOFileCoordinator(
+            accessorURL: pickedURL,
+            executesAccessor: false,
+            coordinationError: coordinationError,
+            onCoordinate: { _ in }
+        )
+        let service = SystemISOInspectionService(
+            securityAccess: security,
+            coordinatorFactory: { coordinator }
+        )
+
+        XCTAssertThrowsError(try service.validateSelectedISO(at: pickedURL)) { error in
+            XCTAssertEqual(
+                error as? FlashPortError,
+                .fileReadFailed(reason: "coordinated metadata read failed (\(NSPOSIXErrorDomain) code \(Int(EIO)))")
+            )
+        }
+        XCTAssertEqual(security.startedURLs, [pickedURL])
+        XCTAssertEqual(security.stoppedURLs, [pickedURL])
+        XCTAssertFalse(security.isActive(pickedURL))
+    }
+
+    func testValidationFailsWhenCoordinatorDoesNotInvokeAccessorAndReleasesScope() {
+        let pickedURL = URL(fileURLWithPath: "/provider/no-accessor.iso")
+        let security = MockSecurityAccess()
+        let coordinator = MockISOFileCoordinator(
+            accessorURL: pickedURL,
+            executesAccessor: false,
+            onCoordinate: { _ in }
+        )
+        let service = SystemISOInspectionService(
+            securityAccess: security,
+            coordinatorFactory: { coordinator }
+        )
+
+        XCTAssertThrowsError(try service.validateSelectedISO(at: pickedURL)) { error in
+            XCTAssertEqual(
+                error as? FlashPortError,
+                .fileReadFailed(reason: "File coordination completed without readable ISO metadata.")
+            )
+        }
+        XCTAssertEqual(security.startedURLs, [pickedURL])
+        XCTAssertEqual(security.stoppedURLs, [pickedURL])
+        XCTAssertFalse(security.isActive(pickedURL))
     }
 
     func testInspectionUsesPickerURLForScopeAndReadsOnlyCoordinatedURL() throws {
