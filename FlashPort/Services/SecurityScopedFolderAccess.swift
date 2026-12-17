@@ -8,7 +8,7 @@ struct SystemSecurityScopedAccess: SecurityScopedAccessing {
         // Calling startAccessing for those URLs can return false even though the
         // app has ordinary read access to them.
         if Self.isInAppContainer(url) { return true }
-        url.startAccessingSecurityScopedResource()
+        return url.startAccessingSecurityScopedResource()
     }
 
     func stopAccessing(_ url: URL) {
