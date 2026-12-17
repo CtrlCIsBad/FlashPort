@@ -3,6 +3,8 @@ import UIKit
 
 struct ContentView: View {
     @StateObject private var viewModel = FlashPortViewModel()
+    @State private var diagnosticEntryCount = 0
+    @State private var diagnosticCopyMessage: String?
 
     var body: some View {
         NavigationStack {
@@ -34,6 +36,17 @@ struct ContentView: View {
             } message: {
                 if let filename = viewModel.report?.generatedFilename {
                     Text("This will permanently remove only \"\(filename)\" from the selected destination folder. No other files will be touched.")
+                }
+            }
+            .task {
+                let diagnosticLog = ISOInspectionDiagnosticLog.shared
+                while !Task.isCancelled {
+                    diagnosticEntryCount = diagnosticLog.count
+                    do {
+                        try await Task.sleep(nanoseconds: 500_000_000)
+                    } catch {
+                        return
+                    }
                 }
             }
         }
@@ -124,10 +137,28 @@ struct ContentView: View {
             }
 
             Button {
-                UIPasteboard.general.string = ISOInspectionDiagnosticLog.shared.contents
+                let diagnosticLog = ISOInspectionDiagnosticLog.shared
+                let snapshot = diagnosticLog.snapshot()
+                diagnosticEntryCount = snapshot.count
+                if snapshot.contents.isEmpty {
+                    diagnosticCopyMessage = "No ISO diagnostics recorded yet."
+                } else {
+                    UIPasteboard.general.string = snapshot.contents
+                    diagnosticCopyMessage = "Diagnostics copied."
+                }
             } label: {
                 Label("Copy Diagnostics", systemImage: "doc.on.doc")
                     .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            Text("Diagnostic entries: \(diagnosticEntryCount)")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+
+            if let diagnosticCopyMessage {
+                Text(diagnosticCopyMessage)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
 
             Text("Copied diagnostics use redacted file paths and names.")

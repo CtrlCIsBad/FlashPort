@@ -3,6 +3,11 @@ import UniformTypeIdentifiers
 
 /// Bounded, synchronized storage for sanitized ISO inspection diagnostics.
 final class ISOInspectionDiagnosticLog: @unchecked Sendable {
+    struct Snapshot: Sendable {
+        let contents: String
+        let count: Int
+    }
+
     static let shared = ISOInspectionDiagnosticLog()
 
     private let lock = NSLock()
@@ -27,6 +32,18 @@ final class ISOInspectionDiagnosticLog: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return messages.joined(separator: "\n")
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return messages.count
+    }
+
+    func snapshot() -> Snapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        return Snapshot(contents: messages.joined(separator: "\n"), count: messages.count)
     }
 
     private static func truncated(_ message: String, maximumBytes: Int) -> String {
