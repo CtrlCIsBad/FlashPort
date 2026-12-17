@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct ContentView: View {
     @StateObject private var viewModel = FlashPortViewModel()
@@ -121,6 +122,17 @@ struct ContentView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
+
+            Button {
+                UIPasteboard.general.string = ISOInspectionDiagnosticLog.shared.contents
+            } label: {
+                Label("Copy Diagnostics", systemImage: "doc.on.doc")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            Text("Copied diagnostics use redacted file paths and names.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
         }
     }
 

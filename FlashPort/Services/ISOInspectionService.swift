@@ -1,6 +1,53 @@
 import Foundation
 import UniformTypeIdentifiers
 
+/// Bounded, synchronized storage for sanitized ISO inspection diagnostics.
+final class ISOInspectionDiagnosticLog: @unchecked Sendable {
+    static let shared = ISOInspectionDiagnosticLog()
+
+    private let lock = NSLock()
+    private var messages: [String] = []
+    private let maximumMessages = 500
+    private let maximumMessageBytes = 4 * 1024
+    private let maximumTotalBytes = 256 * 1024
+
+    private init() {}
+
+    func append(_ message: String) {
+        lock.lock()
+        defer { lock.unlock() }
+
+        messages.append(Self.truncated(message, maximumBytes: maximumMessageBytes))
+        while messages.count > maximumMessages || Self.totalByteCount(of: messages) > maximumTotalBytes {
+            messages.removeFirst()
+        }
+    }
+
+    var contents: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return messages.joined(separator: "\n")
+    }
+
+    private static func truncated(_ message: String, maximumBytes: Int) -> String {
+        var result = String()
+        result.reserveCapacity(maximumBytes)
+        var byteCount = 0
+
+        for scalar in message.unicodeScalars {
+            let scalarByteCount = scalar.utf8.count
+            guard byteCount + scalarByteCount <= maximumBytes else { break }
+            result.unicodeScalars.append(scalar)
+            byteCount += scalarByteCount
+        }
+        return result
+    }
+
+    private static func totalByteCount(of messages: [String]) -> Int {
+        messages.reduce(max(0, messages.count - 1)) { $0 + $1.utf8.count }
+    }
+}
+
 /// Coordinates M1 read-only ISO validation, security-scoped access,
 /// `NSFileCoordinator` reading, and chunked `FileHandle` streaming.
 protocol ISOInspecting: Sendable {
@@ -217,7 +264,7 @@ struct SystemISOInspectionService: ISOInspecting {
         onStageChange: @escaping @Sendable (ISOInspectionStage) -> Void
     ) -> ISOInspectionReport {
         let accessStarted = securityAccess.startAccessing(metadata.url)
-        print("[ISOInspection] startAccessing succeeded=\(accessStarted)")
+        Self.emitDiagnostic("[ISOInspection] startAccessing succeeded=\(accessStarted)")
         Self.logURL("original URL", metadata.url)
 
         guard accessStarted else {
@@ -326,9 +373,9 @@ struct SystemISOInspectionService: ISOInspecting {
             )
         }
 
-        print("[ISOInspection] before coordinateReadingItem")
+        Self.emitDiagnostic("[ISOInspection] before coordinateReadingItem")
         let coordinatorError = coordinator.coordinateReadingItem(at: metadata.url) { coordinatedURL in
-            print("[ISOInspection] coordination accessor entered=true")
+            Self.emitDiagnostic("[ISOInspection] coordination accessor entered=true")
             Self.logURL("coordinated URL", coordinatedURL)
 
             if cancellation.isCancelled {
@@ -349,7 +396,7 @@ struct SystemISOInspectionService: ISOInspecting {
             let resolvedSize = Self.resolveByteSize(for: coordinatedURL) ?? metadata.exactByteCount
 
             do {
-                print("[ISOInspection] before FileHandleChunkReader initialization")
+                Self.emitDiagnostic("[ISOInspection] before FileHandleChunkReader initialization")
                 let reader: FileHandleChunkReader
                 do {
                     reader = try FileHandleChunkReader(
@@ -387,7 +434,7 @@ struct SystemISOInspectionService: ISOInspecting {
                 )
             }
         }
-        print("[ISOInspection] after coordinateReadingItem")
+        Self.emitDiagnostic("[ISOInspection] after coordinateReadingItem")
         if let coordinatorError {
             Self.logNSError(
                 "NSFileCoordinator returned an error",
@@ -468,7 +515,7 @@ struct SystemISOInspectionService: ISOInspecting {
     }
 
     private static func logURL(_ label: String, _ url: URL) {
-        print(
+        emitDiagnostic(
             "[ISOInspection] \(label): scheme=\(url.scheme ?? "<none>"), " +
             "path=\(redactedPath(for: url)), isFileURL=\(url.isFileURL)"
         )
@@ -488,7 +535,7 @@ struct SystemISOInspectionService: ISOInspecting {
             underlyingDescription = "\(underlying.domain) code \(underlying.code): " +
                 sanitize(underlying.localizedDescription, urls: urls)
         }
-        print(
+        emitDiagnostic(
             "[ISOInspection] \(label): domain=\(nsError.domain), code=\(nsError.code), " +
             "description=\(description), underlying=\(underlyingDescription)"
         )
@@ -507,6 +554,11 @@ struct SystemISOInspectionService: ISOInspecting {
             }
         }
         return result
+    }
+
+    private static func emitDiagnostic(_ message: String) {
+        ISOInspectionDiagnosticLog.shared.append(message)
+        print(message)
     }
 
     private func waitForCloudDownload(
