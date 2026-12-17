@@ -210,9 +210,30 @@ final class StreamingISOInspectorTests: XCTestCase {
     private struct MockISOFileMetadataReader: ISOFileMetadataReading {
         let iCloudMetadataUnavailable: Bool
         let volumeMetadataUnavailable: Bool
+        var fileTypeMetadataUnavailable = false
+        var fileTypeStatusUnavailable = false
+        var reportsPackage = false
+        var iCloudStatusUnavailable = false
 
-        func essentialValues(for url: URL) throws -> URLResourceValues {
-            try SystemISOFileMetadataReader().essentialValues(for: url)
+        func fileTypeValues(for url: URL) throws -> URLResourceValues {
+            if reportsPackage {
+                var values = URLResourceValues()
+                values.isDirectory = false
+                values.isPackage = true
+                values.isRegularFile = false
+                return values
+            }
+            if fileTypeMetadataUnavailable {
+                throw NSError(
+                    domain: NSCocoaErrorDomain,
+                    code: NSFileReadNoPermissionError,
+                    userInfo: [NSLocalizedDescriptionKey: "File type metadata unavailable"]
+                )
+            }
+            if fileTypeStatusUnavailable {
+                return URLResourceValues()
+            }
+            return try SystemISOFileMetadataReader().fileTypeValues(for: url)
         }
 
         func iCloudValues(for url: URL) throws -> URLResourceValues {
@@ -222,6 +243,9 @@ final class StreamingISOInspectorTests: XCTestCase {
                     code: NSFileReadNoPermissionError,
                     userInfo: [NSLocalizedDescriptionKey: "Optional iCloud metadata unavailable"]
                 )
+            }
+            if iCloudStatusUnavailable {
+                return URLResourceValues()
             }
             return try SystemISOFileMetadataReader().iCloudValues(for: url)
         }
@@ -235,6 +259,20 @@ final class StreamingISOInspectorTests: XCTestCase {
                 )
             }
             return try SystemISOFileMetadataReader().volumeValues(for: url)
+        }
+    }
+
+    private final class MockISOFileReadProbe: ISOFileReadProbing, @unchecked Sendable {
+        let error: Error?
+        private(set) var probedURL: URL?
+
+        init(error: Error? = nil) {
+            self.error = error
+        }
+
+        func probe(at url: URL) throws {
+            probedURL = url
+            if let error { throw error }
         }
     }
 
@@ -452,7 +490,7 @@ final class StreamingISOInspectorTests: XCTestCase {
         // Validate and inspect .iso
         let metadata = try service.validateSelectedISO(at: isoURL)
         XCTAssertEqual(metadata.filename, "sample.iso")
-        XCTAssertEqual(metadata.exactByteCount, 40_960)
+        XCTAssertNil(metadata.exactByteCount)
         XCTAssertFalse(metadata.requiresDownload)
 
         let report = service.inspectISO(
@@ -507,11 +545,11 @@ final class StreamingISOInspectorTests: XCTestCase {
 
         XCTAssertEqual(metadata.url, isoURL)
         XCTAssertEqual(metadata.filename, isoURL.lastPathComponent)
-        XCTAssertEqual(metadata.exactByteCount, UInt64(bytes.count))
+        XCTAssertNil(metadata.exactByteCount)
         XCTAssertNil(metadata.providerLabel)
     }
 
-    func testValidationSucceedsWhenOptionalICloudMetadataIsUnavailableForLocalISO() throws {
+    func testValidationDoesNotTreatUnavailableICloudMetadataAsConfirmedLocal() throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("FlashPortOptionalICloud-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -521,21 +559,25 @@ final class StreamingISOInspectorTests: XCTestCase {
         let bytes = Data("valid local ISO selection".utf8)
         try bytes.write(to: isoURL)
 
+        let security = MockSecurityAccess()
         let service = SystemISOInspectionService(
-            securityAccess: MockSecurityAccess(),
+            securityAccess: security,
             metadataReader: MockISOFileMetadataReader(
                 iCloudMetadataUnavailable: true,
                 volumeMetadataUnavailable: false
             )
         )
 
-        let metadata = try service.validateSelectedISO(at: isoURL)
-
-        XCTAssertEqual(metadata.url, isoURL)
-        XCTAssertEqual(metadata.exactByteCount, UInt64(bytes.count))
-        XCTAssertFalse(metadata.isCloudBacked)
-        XCTAssertFalse(metadata.requiresDownload)
-        XCTAssertNil(metadata.providerLabel)
+        XCTAssertThrowsError(try service.validateSelectedISO(at: isoURL)) { error in
+            guard let flashError = error as? FlashPortError,
+                  case .fileReadFailed(let reason) = flashError else {
+                return XCTFail("Expected optional iCloud metadata failure, got \(error)")
+            }
+            XCTAssertTrue(reason.contains("Optional iCloud metadata unavailable"))
+        }
+        XCTAssertEqual(security.startedURLs, [isoURL])
+        XCTAssertEqual(security.stoppedURLs, [isoURL])
+        XCTAssertFalse(security.isActive(isoURL))
     }
 
     func testValidationRejectsKnownDirectoryWithISOExtension() throws {
@@ -550,12 +592,116 @@ final class StreamingISOInspectorTests: XCTestCase {
 
         XCTAssertThrowsError(try service.validateSelectedISO(at: directoryURL)) { error in
             guard case FlashPortError.unsupportedFileType = error else {
-                return XCTFail("Expected unsupportedFileType for a directory, got \(error)")
+                return XCTFail("Expected unsupportedFileType for an ISO-named directory, got \(error)")
             }
         }
     }
 
-    func testValidationReadsMetadataFromCoordinatedURLAndRetainsPickedURL() throws {
+    func testValidationRejectsKnownPackageWithISOExtension() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FlashPortInvalidPackageSelection-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let packageURL = tempDir.appendingPathComponent("package.iso")
+        try Data("readable content".utf8).write(to: packageURL)
+        let service = SystemISOInspectionService(
+            securityAccess: MockSecurityAccess(),
+            metadataReader: MockISOFileMetadataReader(
+                iCloudMetadataUnavailable: false,
+                volumeMetadataUnavailable: false,
+                reportsPackage: true
+            )
+        )
+
+        XCTAssertThrowsError(try service.validateSelectedISO(at: packageURL)) { error in
+            guard case FlashPortError.unsupportedFileType = error else {
+                return XCTFail("Expected unsupportedFileType for an ISO-named package, got \(error)")
+            }
+        }
+    }
+
+    func testValidationFailsClearlyWhenFileTypeCannotBeEstablished() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FlashPortUnknownFileType-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let isoURL = tempDir.appendingPathComponent("unknown-type.iso")
+        try Data("readable content".utf8).write(to: isoURL)
+        let service = SystemISOInspectionService(
+            securityAccess: MockSecurityAccess(),
+            metadataReader: MockISOFileMetadataReader(
+                iCloudMetadataUnavailable: false,
+                volumeMetadataUnavailable: false,
+                fileTypeStatusUnavailable: true
+            )
+        )
+
+        XCTAssertThrowsError(try service.validateSelectedISO(at: isoURL)) { error in
+            guard case FlashPortError.providerUnavailable(let reason) = error else {
+                return XCTFail("Expected providerUnavailable when file type is unknown, got \(error)")
+            }
+            XCTAssertTrue(reason.contains("could not confirm"))
+        }
+    }
+
+    func testValidationContinuesToICloudMetadataWhenFileTypeLookupFailsAfterSuccessfulProbe() {
+        let pickedURL = URL(fileURLWithPath: "/provider/metadata-unavailable.iso")
+        let coordinatedURL = URL(fileURLWithPath: "/coordinated/metadata-unavailable.iso")
+        let security = MockSecurityAccess()
+        let probe = MockISOFileReadProbe()
+        let coordinator = MockISOFileCoordinator(accessorURL: coordinatedURL, onCoordinate: { _ in })
+        let service = SystemISOInspectionService(
+            securityAccess: security,
+            coordinatorFactory: { coordinator },
+            metadataReader: MockISOFileMetadataReader(
+                iCloudMetadataUnavailable: true,
+                volumeMetadataUnavailable: false,
+                fileTypeMetadataUnavailable: true
+            ),
+            readProbe: probe
+        )
+
+        XCTAssertThrowsError(try service.validateSelectedISO(at: pickedURL)) { error in
+            guard case FlashPortError.fileReadFailed(let reason) = error else {
+                return XCTFail("Expected the subsequent iCloud metadata failure, got \(error)")
+            }
+            XCTAssertTrue(reason.contains("Optional iCloud metadata unavailable"))
+            XCTAssertFalse(reason.contains("File type metadata unavailable"))
+        }
+        XCTAssertEqual(probe.probedURL, coordinatedURL)
+        XCTAssertEqual(security.startedURLs, [pickedURL])
+        XCTAssertEqual(security.stoppedURLs, [pickedURL])
+        XCTAssertFalse(security.isActive(pickedURL))
+    }
+
+    func testValidationKeepsUnknownICloudStatusExplicit() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FlashPortUnknownICloudStatus-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let isoURL = tempDir.appendingPathComponent("unknown-cloud-status.iso")
+        try Data("readable content".utf8).write(to: isoURL)
+        let service = SystemISOInspectionService(
+            securityAccess: MockSecurityAccess(),
+            metadataReader: MockISOFileMetadataReader(
+                iCloudMetadataUnavailable: false,
+                volumeMetadataUnavailable: false,
+                iCloudStatusUnavailable: true
+            )
+        )
+
+        XCTAssertThrowsError(try service.validateSelectedISO(at: isoURL)) { error in
+            guard case FlashPortError.providerUnavailable(let reason) = error else {
+                return XCTFail("Expected providerUnavailable for unknown iCloud status, got \(error)")
+            }
+            XCTAssertTrue(reason.contains("whether the selected ISO is stored in iCloud"))
+        }
+    }
+
+    func testValidationOpensCoordinatedURLAndRetainsPickedURL() throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("FlashPortValidationCoordination-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -563,9 +709,7 @@ final class StreamingISOInspectorTests: XCTestCase {
 
         let pickedURL = tempDir.appendingPathComponent("picked.iso")
         let coordinatedURL = tempDir.appendingPathComponent("coordinated.iso")
-        let pickedBytes = Data("picked".utf8)
         let coordinatedBytes = Data("metadata from coordinated file".utf8)
-        try pickedBytes.write(to: pickedURL)
         try coordinatedBytes.write(to: coordinatedURL)
 
         let security = MockSecurityAccess()
@@ -593,7 +737,7 @@ final class StreamingISOInspectorTests: XCTestCase {
 
         XCTAssertEqual(coordinatedInput, pickedURL)
         XCTAssertEqual(accessorURL, coordinatedURL)
-        XCTAssertEqual(metadata.exactByteCount, UInt64(coordinatedBytes.count))
+        XCTAssertNil(metadata.exactByteCount)
         XCTAssertEqual(metadata.url, pickedURL)
         XCTAssertTrue(wasScopedDuringCoordination)
         XCTAssertTrue(wasScopedDuringAccessor)
@@ -653,6 +797,78 @@ final class StreamingISOInspectorTests: XCTestCase {
         }
         XCTAssertEqual(security.startedURLs, [pickedURL])
         XCTAssertEqual(security.stoppedURLs, [pickedURL])
+        XCTAssertFalse(security.isActive(pickedURL))
+    }
+
+    func testValidationMapsPermissionDeniedReadProbe() {
+        let pickedURL = URL(fileURLWithPath: "/provider/permission-denied.iso")
+        let coordinatedURL = URL(fileURLWithPath: "/coordinated/permission-denied.iso")
+        let probeError = NSError(
+            domain: NSCocoaErrorDomain,
+            code: NSFileReadNoPermissionError,
+            userInfo: [NSLocalizedDescriptionKey: "Read permission denied during probe"]
+        )
+        let security = MockSecurityAccess()
+        let probe = MockISOFileReadProbe(error: probeError)
+        let coordinator = MockISOFileCoordinator(accessorURL: coordinatedURL, onCoordinate: { _ in })
+        let service = SystemISOInspectionService(
+            securityAccess: security,
+            coordinatorFactory: { coordinator },
+            metadataReader: MockISOFileMetadataReader(
+                iCloudMetadataUnavailable: false,
+                volumeMetadataUnavailable: false,
+                fileTypeMetadataUnavailable: true
+            ),
+            readProbe: probe
+        )
+
+        XCTAssertThrowsError(try service.validateSelectedISO(at: pickedURL)) { error in
+            guard let flashError = error as? FlashPortError,
+                  case .fileReadFailed(let reason) = flashError else {
+                return XCTFail("Expected a mapped read-permission error, got \(error)")
+            }
+            XCTAssertTrue(reason.contains("Read permission denied during probe"))
+            XCTAssertTrue(reason.contains(NSCocoaErrorDomain))
+            XCTAssertTrue(reason.contains("code \(NSFileReadNoPermissionError)"))
+        }
+        XCTAssertEqual(probe.probedURL, coordinatedURL)
+        XCTAssertEqual(security.startedURLs, [pickedURL])
+        XCTAssertEqual(security.stoppedURLs, [pickedURL])
+        XCTAssertFalse(security.isActive(pickedURL))
+    }
+
+    func testValidationPreservesProbeErrorWhenFileTypeMetadataFailsAndReleasesScope() {
+        let pickedURL = URL(fileURLWithPath: "/provider/probe-failure.iso")
+        let coordinatedURL = URL(fileURLWithPath: "/coordinated/probe-failure.iso")
+        let probeError = NSError(
+            domain: NSPOSIXErrorDomain,
+            code: Int(EIO),
+            userInfo: [NSLocalizedDescriptionKey: "Injected probe failure"]
+        )
+        let security = MockSecurityAccess()
+        let probe = MockISOFileReadProbe(error: probeError)
+        let coordinator = MockISOFileCoordinator(accessorURL: coordinatedURL, onCoordinate: { _ in })
+        let service = SystemISOInspectionService(
+            securityAccess: security,
+            coordinatorFactory: { coordinator },
+            metadataReader: MockISOFileMetadataReader(
+                iCloudMetadataUnavailable: false,
+                volumeMetadataUnavailable: false,
+                fileTypeMetadataUnavailable: true
+            ),
+            readProbe: probe
+        )
+
+        XCTAssertThrowsError(try service.validateSelectedISO(at: pickedURL)) { error in
+            guard let flashError = error as? FlashPortError,
+                  case .fileReadFailed(let reason) = flashError else {
+                return XCTFail("Expected a mapped probe failure, got \(error)")
+            }
+            XCTAssertTrue(reason.contains("Injected probe failure"))
+        }
+        XCTAssertEqual(probe.probedURL, coordinatedURL)
+        XCTAssertEqual(security.startCount, 1)
+        XCTAssertEqual(security.stopCount, 1)
         XCTAssertFalse(security.isActive(pickedURL))
     }
 

@@ -87,20 +87,17 @@ protocol ISOFileDownloading: Sendable {
 }
 
 protocol ISOFileMetadataReading: Sendable {
-    func essentialValues(for url: URL) throws -> URLResourceValues
+    func fileTypeValues(for url: URL) throws -> URLResourceValues
     func iCloudValues(for url: URL) throws -> URLResourceValues
     func volumeValues(for url: URL) throws -> URLResourceValues
 }
 
 struct SystemISOFileMetadataReader: ISOFileMetadataReading {
-    func essentialValues(for url: URL) throws -> URLResourceValues {
+    func fileTypeValues(for url: URL) throws -> URLResourceValues {
         try url.resourceValues(forKeys: [
-            .localizedNameKey,
             .isDirectoryKey,
             .isPackageKey,
-            .isRegularFileKey,
-            .contentTypeKey,
-            .fileSizeKey
+            .isRegularFileKey
         ])
     }
 
@@ -119,9 +116,20 @@ struct SystemISOFileMetadataReader: ISOFileMetadataReading {
     }
 }
 
+protocol ISOFileReadProbing: Sendable {
+    func probe(at url: URL) throws
+}
+
+struct SystemISOFileReadProbe: ISOFileReadProbing {
+    func probe(at url: URL) throws {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        _ = try handle.read(upToCount: 1)
+    }
+}
+
 private struct CoordinatedISOResourceValues {
-    let essential: URLResourceValues
-    let iCloud: URLResourceValues?
+    let iCloud: URLResourceValues
     let volume: URLResourceValues?
 }
 
@@ -214,6 +222,7 @@ struct SystemISOInspectionService: ISOInspecting {
     private let coordinatorFactory: @Sendable () -> ISOFileCoordinating
     private let fileDownloader: ISOFileDownloading
     private let metadataReader: ISOFileMetadataReading
+    private let readProbe: ISOFileReadProbing
     private let cloudDownloadTimeout: TimeInterval
     private let cloudDownloadPollInterval: TimeInterval
 
@@ -222,6 +231,7 @@ struct SystemISOInspectionService: ISOInspecting {
         coordinatorFactory: @escaping @Sendable () -> ISOFileCoordinating = { SystemISOFileCoordinator() },
         fileDownloader: ISOFileDownloading = SystemISOFileDownloader(),
         metadataReader: ISOFileMetadataReading = SystemISOFileMetadataReader(),
+        readProbe: ISOFileReadProbing = SystemISOFileReadProbe(),
         cloudDownloadTimeout: TimeInterval = 30 * 60,
         cloudDownloadPollInterval: TimeInterval = 0.25
     ) {
@@ -229,6 +239,7 @@ struct SystemISOInspectionService: ISOInspecting {
         self.coordinatorFactory = coordinatorFactory
         self.fileDownloader = fileDownloader
         self.metadataReader = metadataReader
+        self.readProbe = readProbe
         self.cloudDownloadTimeout = max(0, cloudDownloadTimeout)
         self.cloudDownloadPollInterval = max(0.01, cloudDownloadPollInterval)
     }
@@ -246,6 +257,15 @@ struct SystemISOInspectionService: ISOInspecting {
         }
         defer { securityAccess.stopAccessing(url) }
 
+        let pathExtension = url.pathExtension.lowercased()
+        guard pathExtension == "iso" else {
+            let typeLabel = pathExtension.isEmpty ? "unknown type" : ".\(pathExtension)"
+            throw FlashPortError.unsupportedFileType(
+                filename: fallbackFilename,
+                detail: "Expected an .iso file (got \(typeLabel))."
+            )
+        }
+
         var coordinatedURLForDiagnostics: URL?
         var metadataResult: Result<CoordinatedISOResourceValues, Error>?
         let coordinator = coordinatorFactory()
@@ -255,17 +275,64 @@ struct SystemISOInspectionService: ISOInspecting {
             coordinatedURLForDiagnostics = coordinatedURL
             Self.emitDiagnostic("[ISOInspection] validation coordination accessor entered=true")
             Self.logURL("validation coordinated URL", coordinatedURL)
-            Self.emitDiagnostic("[ISOInspection] before essential validation resourceValues")
-            do {
-                let essentialValues = try metadataReader.essentialValues(for: coordinatedURL)
-                Self.emitDiagnostic("[ISOInspection] after essential validation resourceValues succeeded")
 
-                let iCloudValues: URLResourceValues?
+            do {
+                var probeFailure: Error?
+                Self.emitDiagnostic("[ISOInspection] before validation FileHandle read probe")
+                do {
+                    try readProbe.probe(at: coordinatedURL)
+                    Self.emitDiagnostic("[ISOInspection] after validation FileHandle read probe succeeded")
+                } catch {
+                    probeFailure = error
+                    Self.logNSError("validation FileHandle read probe failed", error: error, urls: [url, coordinatedURL])
+                }
+
+                let fileTypeValues: URLResourceValues?
+                do {
+                    fileTypeValues = try metadataReader.fileTypeValues(for: coordinatedURL)
+                } catch {
+                    Self.logNSError("validation file type metadata failed", error: error, urls: [url, coordinatedURL])
+                    if let probeFailure {
+                        throw probeFailure
+                    }
+                    fileTypeValues = nil
+                }
+
+                let isKnownUnsupported = fileTypeValues.map {
+                    $0.isDirectory == true || $0.isPackage == true || $0.isRegularFile == false
+                } ?? false
+                if isKnownUnsupported {
+                    throw FlashPortError.unsupportedFileType(
+                        filename: fallbackFilename,
+                        detail: "Selected item is not a regular file; please select a single .iso file."
+                    )
+                }
+
+                if let probeFailure {
+                    throw probeFailure
+                }
+
+                if let fileTypeValues {
+                    guard fileTypeValues.isRegularFile == true else {
+                        throw FlashPortError.providerUnavailable(
+                            reason: "The file provider could not confirm that the selected ISO is a regular file."
+                        )
+                    }
+                }
+
+                let iCloudValues: URLResourceValues
                 do {
                     iCloudValues = try metadataReader.iCloudValues(for: coordinatedURL)
                 } catch {
-                    iCloudValues = nil
-                    Self.logNSError("optional iCloud metadata unavailable during validation", error: error, urls: [url, coordinatedURL])
+                    Self.logNSError("iCloud metadata unavailable during validation", error: error, urls: [url, coordinatedURL])
+                    throw error
+                }
+
+                guard iCloudValues.isUbiquitousItem != nil else {
+                    let error = FlashPortError.providerUnavailable(
+                        reason: "The file provider did not report whether the selected ISO is stored in iCloud."
+                    )
+                    throw error
                 }
 
                 let volumeValues: URLResourceValues?
@@ -277,17 +344,11 @@ struct SystemISOInspectionService: ISOInspecting {
                 }
 
                 metadataResult = .success(CoordinatedISOResourceValues(
-                    essential: essentialValues,
                     iCloud: iCloudValues,
                     volume: volumeValues
                 ))
             } catch {
                 metadataResult = .failure(error)
-                Self.logNSError(
-                    "essential validation resourceValues failed",
-                    error: error,
-                    urls: [url, coordinatedURL]
-                )
             }
         }
         Self.emitDiagnostic("[ISOInspection] after validation coordinateReadingItem")
@@ -315,43 +376,16 @@ struct SystemISOInspectionService: ISOInspecting {
         } catch {
             throw FlashPortError.mapSystemError(error, operation: "inspection")
         }
-        let values = resourceValues.essential
         let iCloudValues = resourceValues.iCloud
         let volumeValues = resourceValues.volume
 
-        let filename = (values.localizedName?.isEmpty == false ? values.localizedName : nil) ?? fallbackFilename
-
-        if values.isDirectory == true || values.isPackage == true || values.isRegularFile == false {
-            throw FlashPortError.unsupportedFileType(
-                filename: filename,
-                detail: "Selected item is not a regular file; please select a single .iso file."
-            )
-        }
-
-        let pathExtension = url.pathExtension.lowercased()
-        let isoUTType = UTType(filenameExtension: "iso")
-        let conformsToISO = isoUTType.map { values.contentType?.conforms(to: $0) == true } ?? false
-
-        guard pathExtension == "iso" || conformsToISO else {
-            let typeLabel = values.contentType?.preferredFilenameExtension ?? (pathExtension.isEmpty ? "unknown type" : ".\(pathExtension)")
-            throw FlashPortError.unsupportedFileType(
-                filename: filename,
-                detail: "Expected an .iso file (got \(typeLabel))."
-            )
-        }
-
-        let isCloudBacked = iCloudValues?.isUbiquitousItem == true
+        let filename = fallbackFilename
+        let isCloudBacked = iCloudValues.isUbiquitousItem == true
         let requiresDownload = Self.requiresDownload(
             isCloudBacked: isCloudBacked,
-            status: iCloudValues?.ubiquitousItemDownloadingStatus
+            status: iCloudValues.ubiquitousItemDownloadingStatus
         )
-
-        let exactByteCount: UInt64? = {
-            if let size = values.fileSize, size >= 0 {
-                return UInt64(size)
-            }
-            return nil
-        }()
+        let exactByteCount: UInt64? = nil
 
         let providerLabel: String? = {
             if isCloudBacked {
