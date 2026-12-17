@@ -216,7 +216,11 @@ struct SystemISOInspectionService: ISOInspecting {
         cancellation: InspectionCancellationToken,
         onStageChange: @escaping @Sendable (ISOInspectionStage) -> Void
     ) -> ISOInspectionReport {
-        guard securityAccess.startAccessing(metadata.url) else {
+        let accessStarted = securityAccess.startAccessing(metadata.url)
+        print("[ISOInspection] startAccessing succeeded=\(accessStarted)")
+        Self.logURL("original URL", metadata.url)
+
+        guard accessStarted else {
             let error = FlashPortError.isoSecurityScopeAccessDenied(filename: metadata.filename)
             onStageChange(.failed)
             return ISOInspectionReport(
@@ -322,7 +326,11 @@ struct SystemISOInspectionService: ISOInspecting {
             )
         }
 
+        print("[ISOInspection] before coordinateReadingItem")
         let coordinatorError = coordinator.coordinateReadingItem(at: metadata.url) { coordinatedURL in
+            print("[ISOInspection] coordination accessor entered=true")
+            Self.logURL("coordinated URL", coordinatedURL)
+
             if cancellation.isCancelled {
                 report = ISOInspectionReport(
                     filename: metadata.filename,
@@ -341,10 +349,21 @@ struct SystemISOInspectionService: ISOInspecting {
             let resolvedSize = Self.resolveByteSize(for: coordinatedURL) ?? metadata.exactByteCount
 
             do {
-                let reader = try FileHandleChunkReader(
-                    fileURL: coordinatedURL,
-                    expectedByteCount: resolvedSize
-                )
+                print("[ISOInspection] before FileHandleChunkReader initialization")
+                let reader: FileHandleChunkReader
+                do {
+                    reader = try FileHandleChunkReader(
+                        fileURL: coordinatedURL,
+                        expectedByteCount: resolvedSize
+                    )
+                } catch {
+                    Self.logNSError(
+                        "FileHandleChunkReader initialization failed",
+                        error: error,
+                        urls: [metadata.url, coordinatedURL]
+                    )
+                    throw error
+                }
                 report = StreamingISOInspector.inspect(
                     reader: reader,
                     filename: metadata.filename,
@@ -367,6 +386,14 @@ struct SystemISOInspectionService: ISOInspecting {
                     warnings: []
                 )
             }
+        }
+        print("[ISOInspection] after coordinateReadingItem")
+        if let coordinatorError {
+            Self.logNSError(
+                "NSFileCoordinator returned an error",
+                error: coordinatorError,
+                urls: [metadata.url]
+            )
         }
 
         if cancellation.isCancelled || (coordinatorError?.domain == NSCocoaErrorDomain && coordinatorError?.code == NSUserCancelledError) {
@@ -438,6 +465,48 @@ struct SystemISOInspectionService: ISOInspecting {
             return UInt64(size)
         }
         return nil
+    }
+
+    private static func logURL(_ label: String, _ url: URL) {
+        print(
+            "[ISOInspection] \(label): scheme=\(url.scheme ?? "<none>"), " +
+            "path=\(redactedPath(for: url)), isFileURL=\(url.isFileURL)"
+        )
+    }
+
+    private static func redactedPath(for url: URL) -> String {
+        let pathExtension = url.pathExtension
+        let filename = pathExtension.isEmpty ? "<redacted>" : "<redacted>.\(pathExtension)"
+        return "/…/\(filename)"
+    }
+
+    private static func logNSError(_ label: String, error: Error, urls: [URL]) {
+        let nsError = error as NSError
+        let description = sanitize(nsError.localizedDescription, urls: urls)
+        var underlyingDescription = "<none>"
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError {
+            underlyingDescription = "\(underlying.domain) code \(underlying.code): " +
+                sanitize(underlying.localizedDescription, urls: urls)
+        }
+        print(
+            "[ISOInspection] \(label): domain=\(nsError.domain), code=\(nsError.code), " +
+            "description=\(description), underlying=\(underlyingDescription)"
+        )
+    }
+
+    private static func sanitize(_ text: String, urls: [URL]) -> String {
+        var result = text.replacingOccurrences(
+            of: NSHomeDirectory(),
+            with: "<app-container>"
+        )
+        for url in urls where !url.path.isEmpty {
+            result = result.replacingOccurrences(of: url.path, with: redactedPath(for: url))
+            let filename = url.lastPathComponent
+            if !filename.isEmpty {
+                result = result.replacingOccurrences(of: filename, with: "<redacted-filename>")
+            }
+        }
+        return result
     }
 
     private func waitForCloudDownload(
