@@ -111,6 +111,32 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             2>&1 | tee build/logs/xcodebuild-simulator-tests.log
 
+      - name: Extract simulator test failure details
+        if: always()
+        shell: bash
+        run: |
+          set -uo pipefail
+
+          RESULT_BUNDLE="build/TestResults.xcresult"
+
+          if [ ! -d "$RESULT_BUNDLE" ]; then
+            echo "No test result bundle found."
+            exit 0
+          fi
+
+          echo "=== TEST SUMMARY ==="
+          xcrun xcresulttool get test-results summary \
+            --path "$RESULT_BUNDLE" \
+            --format json \
+            | tee build/logs/test-summary.json
+
+          echo ""
+          echo "=== TEST DETAILS ==="
+          xcrun xcresulttool get test-results tests \
+            --path "$RESULT_BUNDLE" \
+            --format json \
+            | tee build/logs/test-details.json
+
       - name: Build unsigned iOS device app
         shell: bash
         run: |
