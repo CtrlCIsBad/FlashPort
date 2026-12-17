@@ -192,9 +192,14 @@ struct SystemISOInspectionService: ISOInspecting {
     }
 
     func validateSelectedISO(at url: URL) throws -> ISOSelectedFileMetadata {
+        Self.emitDiagnostic("[ISOInspection] selection validation began")
         let fallbackFilename = url.lastPathComponent.isEmpty ? "Selected File" : url.lastPathComponent
+        let accessStarted = securityAccess.startAccessing(url)
+        Self.emitDiagnostic("[ISOInspection] validation startAccessing succeeded=\(accessStarted)")
+        Self.logURL("validation original URL", url)
 
-        guard securityAccess.startAccessing(url) else {
+        guard accessStarted else {
+            Self.emitDiagnostic("[ISOInspection] validation security-scope acquisition failed")
             throw FlashPortError.isoSecurityScopeAccessDenied(filename: fallbackFilename)
         }
         defer { securityAccess.stopAccessing(url) }
@@ -214,8 +219,11 @@ struct SystemISOInspectionService: ISOInspecting {
 
         let values: URLResourceValues
         do {
+            Self.emitDiagnostic("[ISOInspection] before validation resourceValues")
             values = try url.resourceValues(forKeys: keys)
+            Self.emitDiagnostic("[ISOInspection] after validation resourceValues succeeded")
         } catch {
+            Self.logNSError("validation resourceValues failed", error: error, urls: [url])
             throw FlashPortError.mapSystemError(error, operation: "inspection")
         }
 
