@@ -113,12 +113,19 @@ enum ISOStructureParser {
 
         var udfIdentifiers: [String] = []
         var udfMalformedReason: String?
+        var udfIncompleteReason: String?
+        var udfStarted = false
+        var udfHasNSR = false
+        var udfEnded = false
 
         var sectorIndex = 0
         while sectorIndex < maxDescriptorsToScan {
             let offset = systemAreaBytes + sectorIndex * sectorSize
             let offset64 = UInt64(offset)
             guard offset64 < totalByteCount else {
+                if udfStarted && !udfEnded {
+                    udfIncompleteReason = "UDF Volume Recognition Sequence ended at EOF before TEA01."
+                }
                 if sawISO9660PVD && !sawISO9660Terminator && isoMalformedReason == nil {
                     isoMalformedReason = "ISO 9660 descriptor sequence ended at EOF before reaching a Volume Descriptor Set Terminator."
                 }
@@ -126,6 +133,9 @@ enum ISOStructureParser {
             }
 
             if offset64 + UInt64(sectorSize) > totalByteCount {
+                if udfStarted && !udfEnded {
+                    udfIncompleteReason = "UDF Volume Recognition descriptor at offset \(offset) is truncated at EOF."
+                }
                 if sawISO9660PVD || !udfIdentifiers.isEmpty {
                     let msg = "Descriptor at offset \(offset) is truncated at EOF."
                     if sawISO9660PVD && !sawISO9660Terminator {
@@ -138,6 +148,9 @@ enum ISOStructureParser {
             }
 
             if offset + sectorSize > bytes.count {
+                if udfStarted && !udfEnded {
+                    udfIncompleteReason = "UDF Volume Recognition Sequence exceeded the scanned header window before TEA01."
+                }
                 if sawISO9660PVD && !sawISO9660Terminator && isoMalformedReason == nil {
                     isoIncompleteReason = "ISO 9660 descriptor sequence exceeded scanned header window before reaching a Volume Descriptor Set Terminator."
                 }
@@ -148,7 +161,20 @@ enum ISOStructureParser {
             let stdId = asciiString(bytes: bytes, start: offset + 1, length: 5)
             let version = bytes[offset + 6]
 
-            if stdId == "CD001" {
+            let udfIdentifiersSet = ["BEA01", "NSR02", "NSR03", "TEA01", "BOOT2"]
+            if udfEnded && !udfIdentifiersSet.contains(stdId) { break }
+
+            if stdId == "CD001" && udfStarted && !udfEnded {
+                // Older bridge media can include a CD-ROM descriptor in the extended area.
+                // ECMA-119 permits version 2 for type 2 enhanced descriptors.
+                let validVersion = descType == 2 ? (version == 1 || version == 2) : version == 1
+                let validType = descType == 0 || descType == 1 || descType == 2
+                    || descType == 3 || descType == 255
+                if !validType || !validVersion {
+                    udfMalformedReason = "Embedded CD-ROM descriptor has invalid type \(descType) or version \(version)."
+                    break
+                }
+            } else if stdId == "CD001" {
                 if sawISO9660Terminator {
                     isoMalformedReason = "ISO 9660 descriptor found after the Volume Descriptor Set Terminator."
                     break
@@ -186,19 +212,47 @@ enum ISOStructureParser {
                 default:
                     break
                 }
-            } else if descType == 0 && (stdId == "BEA01" || stdId == "NSR02" || stdId == "NSR03" || stdId == "TEA01" || stdId == "BOOT2") {
+            } else if udfIdentifiersSet.contains(stdId) {
                 if sawISO9660PVD && !sawISO9660Terminator && isoMalformedReason == nil {
                     isoMalformedReason = "ISO 9660 descriptor sequence transitioned to UDF without a Volume Descriptor Set Terminator."
                 }
-                if version != 1 {
-                    udfMalformedReason = "UDF Volume Recognition descriptor \"\(stdId)\" has unexpected version \(version)."
+                if descType != 0 || version != 1 {
+                    udfMalformedReason = "UDF Volume Recognition descriptor \"\(stdId)\" has invalid type or version."
                     break
                 }
                 udfIdentifiers.append(stdId)
-                if stdId == "TEA01" {
+                if udfEnded {
+                    udfMalformedReason = "UDF Volume Recognition Sequence contains a second extended area or descriptor after TEA01."
                     break
                 }
+                switch stdId {
+                case "BEA01":
+                    if udfStarted {
+                        udfMalformedReason = "UDF Volume Recognition Sequence contains a duplicate BEA01."
+                    }
+                    udfStarted = true
+                case "NSR02", "NSR03":
+                    if !udfStarted || udfHasNSR {
+                        udfMalformedReason = "UDF NSR descriptor must occur exactly once inside the extended area."
+                    }
+                    udfHasNSR = true
+                case "TEA01":
+                    if !udfStarted || !udfHasNSR {
+                        udfMalformedReason = "UDF TEA01 must follow an NSR descriptor inside the extended area."
+                    }
+                    udfEnded = true
+                case "BOOT2":
+                    if !udfStarted {
+                        udfMalformedReason = "UDF BOOT2 must occur inside the extended area."
+                    }
+                default:
+                    break
+                }
+                if udfMalformedReason != nil { break }
             } else {
+                if udfStarted && !udfEnded {
+                    udfIncompleteReason = "UDF Volume Recognition Sequence ended at offset \(offset) before TEA01."
+                }
                 if sawISO9660PVD && !sawISO9660Terminator && isoMalformedReason == nil {
                     isoMalformedReason = "ISO 9660 descriptor sequence ended at offset \(offset) without a Volume Descriptor Set Terminator."
                 }
@@ -218,6 +272,9 @@ enum ISOStructureParser {
 
         if sawISO9660PVD && !sawISO9660Terminator && isoMalformedReason == nil && isoIncompleteReason == nil {
             isoIncompleteReason = "ISO 9660 Primary Volume Descriptor found without a Volume Descriptor Set Terminator within \(maxDescriptorsToScan) sectors."
+        }
+        if udfStarted && !udfEnded && udfMalformedReason == nil && udfIncompleteReason == nil {
+            udfIncompleteReason = "UDF Volume Recognition Sequence exceeded the scan limit before TEA01."
         }
 
         if sawISO9660PVD || sawISODescriptor || isoMalformedReason != nil || isoIncompleteReason != nil {
@@ -259,26 +316,34 @@ enum ISOStructureParser {
                     bootCatalogReader: bootCatalogReader
                 )
             )
+        } else if sawISODescriptor {
+            let complete = sawISO9660PVD && sawISO9660Terminator
+                && isoMalformedReason == nil && isoIncompleteReason == nil
+            findings.append(
+                ISOStructureFinding(
+                    id: "elTorito", kind: .elTorito,
+                    status: complete ? .notDetected : .incomplete,
+                    summary: complete
+                        ? "El Torito Boot Record was not detected in the inspected ISO 9660 descriptor sequence."
+                        : "El Torito presence could not be determined from the incomplete or malformed ISO 9660 descriptor sequence.",
+                    details: [],
+                    limitationNote: "This finding does not establish bootability."
+                )
+            )
         }
 
         if !udfIdentifiers.isEmpty || udfMalformedReason != nil {
-            let hasBEA = udfIdentifiers.contains("BEA01")
-            let hasNSR = udfIdentifiers.contains("NSR02") || udfIdentifiers.contains("NSR03")
-            let hasTEA = udfIdentifiers.contains("TEA01")
-
             let status: ISOStructureFinding.FindingStatus
             let summary: String
             if let udfMalformedReason {
                 status = .malformedOrTruncated
                 summary = udfMalformedReason
-            } else if hasBEA && hasNSR && hasTEA,
-                      udfIdentifiers.first == "BEA01",
-                      udfIdentifiers.last == "TEA01" {
+            } else if udfStarted && udfHasNSR && udfEnded {
                 status = .recognized
                 summary = "UDF Volume Recognition Sequence validated (BEA01 -> NSR -> TEA01)."
             } else {
                 status = .incomplete
-                summary = "Partial UDF Volume Recognition descriptors detected (\(udfIdentifiers.joined(separator: ", ")))."
+                summary = udfIncompleteReason ?? "Partial UDF Volume Recognition descriptors detected (\(udfIdentifiers.joined(separator: ", ")))."
             }
 
             findings.append(

@@ -38,6 +38,126 @@ final class ISOStructureParserTests: XCTestCase {
         XCTAssertEqual(report.findings.first { $0.kind == .udf }?.status, .recognized)
     }
 
+    func testElToritoAbsenceRequiresCompleteISO9660Sequence() {
+        var image = Data(count: 40_960)
+        writeISO9660PVD(into: &image, at: 32_768, volumeID: "NO_BOOT_RECORD", systemID: "", spaceBlocks: 20, blockSize: 2048)
+        writeISO9660Terminator(into: &image, at: 34_816)
+        let complete = ISOStructureParser.parse(headerData: image, totalByteCount: UInt64(image.count))
+        let absent = complete.findings.first { $0.kind == .elTorito }
+        XCTAssertEqual(absent?.status, .notDetected)
+        XCTAssertTrue(absent?.summary.contains("not detected in the inspected") == true)
+
+        let incomplete = ISOStructureParser.parse(
+            headerData: Data(image.prefix(34_816)), totalByteCount: UInt64(image.count)
+        )
+        XCTAssertEqual(incomplete.findings.first { $0.kind == .elTorito }?.status, .incomplete)
+
+        image[32_768 + 6] = 2
+        let malformed = ISOStructureParser.parse(headerData: image, totalByteCount: UInt64(image.count))
+        XCTAssertEqual(malformed.findings.first { $0.kind == .elTorito }?.status, .incomplete)
+    }
+
+    func testUDFRecognizesBothNSRVersions() {
+        for nsr in ["NSR02", "NSR03"] {
+            var image = Data(count: 40_960)
+            for (index, identifier) in ["BEA01", nsr, "TEA01"].enumerated() {
+                writeUDFDescriptor(into: &image, at: 32_768 + index * 2048, identifier: identifier)
+            }
+            let finding = ISOStructureParser.parse(headerData: image, totalByteCount: UInt64(image.count))
+                .findings.first { $0.kind == .udf }
+            XCTAssertEqual(finding?.status, .recognized, nsr)
+        }
+    }
+
+    func testUDFRecognizesLegacyBridgeWithEmbeddedCDROMDescriptor() {
+        var image = Data(count: 49_152)
+        writeISO9660PVD(into: &image, at: 32_768, volumeID: "BRIDGE", systemID: "", spaceBlocks: 24, blockSize: 2048)
+        writeISO9660Terminator(into: &image, at: 34_816)
+        writeUDFDescriptor(into: &image, at: 36_864, identifier: "BEA01")
+        writeUDFDescriptor(into: &image, at: 38_912, identifier: "NSR02")
+        writeISO9660PVD(into: &image, at: 40_960, volumeID: "BRIDGE", systemID: "", spaceBlocks: 24, blockSize: 2048)
+        writeUDFDescriptor(into: &image, at: 43_008, identifier: "TEA01")
+
+        let report = ISOStructureParser.parse(headerData: image, totalByteCount: UInt64(image.count))
+        XCTAssertEqual(report.findings.first { $0.kind == .iso9660 }?.status, .recognized)
+        XCTAssertEqual(report.findings.first { $0.kind == .udf }?.status, .recognized)
+        XCTAssertEqual(report.findings.first { $0.kind == .elTorito }?.status, .notDetected)
+    }
+
+    func testUDFAcceptsDefinedEmbeddedCD001TypeAndVersionPairs() {
+        let pairs: [(UInt8, UInt8)] = [(0, 1), (1, 1), (2, 1), (2, 2), (3, 1), (255, 1)]
+        for (type, version) in pairs {
+            var image = Data(count: 40_960)
+            writeUDFDescriptor(into: &image, at: 32_768, identifier: "BEA01")
+            writeUDFDescriptor(into: &image, at: 34_816, identifier: "NSR03")
+            image[36_864] = type
+            image.replaceSubrange(36_865..<36_870, with: Data("CD001".utf8))
+            image[36_870] = version
+            writeUDFDescriptor(into: &image, at: 38_912, identifier: "TEA01")
+
+            let finding = ISOStructureParser.parse(headerData: image, totalByteCount: UInt64(image.count))
+                .findings.first { $0.kind == .udf }
+            XCTAssertEqual(finding?.status, .recognized, "Type \(type), version \(version)")
+        }
+    }
+
+    func testUDFRejectsInvalidEmbeddedCD001TypeAndVersionPairs() {
+        let pairs: [(UInt8, UInt8)] = [(4, 1), (254, 1), (0, 2), (1, 2), (2, 0), (2, 3), (3, 2), (255, 2)]
+        for (type, version) in pairs {
+            var image = Data(count: 40_960)
+            writeUDFDescriptor(into: &image, at: 32_768, identifier: "BEA01")
+            writeUDFDescriptor(into: &image, at: 34_816, identifier: "NSR02")
+            image[36_864] = type
+            image.replaceSubrange(36_865..<36_870, with: Data("CD001".utf8))
+            image[36_870] = version
+            writeUDFDescriptor(into: &image, at: 38_912, identifier: "TEA01")
+
+            let finding = ISOStructureParser.parse(headerData: image, totalByteCount: UInt64(image.count))
+                .findings.first { $0.kind == .udf }
+            XCTAssertEqual(finding?.status, .malformedOrTruncated, "Type \(type), version \(version)")
+            XCTAssertTrue(finding?.summary.contains("invalid type \(type) or version \(version)") == true)
+        }
+    }
+
+    func testUDFRejectsInvalidOrderAndDuplicateDescriptors() {
+        let sequences = [
+            ["NSR02", "BEA01", "TEA01"],
+            ["BEA01", "TEA01"],
+            ["BEA01", "BEA01", "NSR03", "TEA01"],
+            ["BEA01", "NSR02", "NSR03", "TEA01"],
+            ["BEA01", "NSR03", "TEA01", "TEA01"],
+            ["BOOT2", "BEA01", "NSR03", "TEA01"]
+        ]
+        for sequence in sequences {
+            var image = Data(count: 49_152)
+            for (index, identifier) in sequence.enumerated() {
+                writeUDFDescriptor(into: &image, at: 32_768 + index * 2048, identifier: identifier)
+            }
+            let finding = ISOStructureParser.parse(headerData: image, totalByteCount: UInt64(image.count))
+                .findings.first { $0.kind == .udf }
+            XCTAssertEqual(finding?.status, .malformedOrTruncated, sequence.joined(separator: ", "))
+        }
+    }
+
+    func testUDFReportsTruncationAndHeaderWindowExhaustionAsIncomplete() {
+        var image = Data(count: 40_960)
+        writeUDFDescriptor(into: &image, at: 32_768, identifier: "BEA01")
+        writeUDFDescriptor(into: &image, at: 34_816, identifier: "NSR03")
+        writeUDFDescriptor(into: &image, at: 36_864, identifier: "TEA01")
+
+        let truncated = Data(image.prefix(34_816 + 100))
+        let eof = ISOStructureParser.parse(headerData: truncated, totalByteCount: UInt64(truncated.count))
+            .findings.first { $0.kind == .udf }
+        XCTAssertEqual(eof?.status, .incomplete)
+        XCTAssertTrue(eof?.summary.contains("truncated at EOF") == true)
+
+        let window = ISOStructureParser.parse(
+            headerData: Data(image.prefix(36_864)), totalByteCount: UInt64(image.count)
+        ).findings.first { $0.kind == .udf }
+        XCTAssertEqual(window?.status, .incomplete)
+        XCTAssertTrue(window?.summary.contains("scanned header window") == true)
+    }
+
     func testISO9660DescriptorAfterTerminatorRemainsMalformed() {
         var image = Data(count: 40_960)
         writeISO9660PVD(into: &image, at: 32_768, volumeID: "AFTER_TERM", systemID: "", spaceBlocks: 20, blockSize: 2048)

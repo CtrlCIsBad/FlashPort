@@ -465,6 +465,7 @@ struct ContentView: View {
     private func colorForFinding(_ status: ISOStructureFinding.FindingStatus) -> Color {
         switch status {
         case .recognized: return .green
+        case .notDetected: return .secondary
         case .incomplete: return .orange
         case .malformedOrTruncated: return .red
         }

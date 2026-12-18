@@ -83,12 +83,14 @@ struct ISOStructureFinding: Equatable, Identifiable, Sendable {
 
     enum FindingStatus: String, Equatable, Sendable {
         case recognized
+        case notDetected
         case incomplete
         case malformedOrTruncated
 
         var label: String {
             switch self {
             case .recognized: return "Recognized"
+            case .notDetected: return "Not detected"
             case .incomplete: return "Incomplete"
             case .malformedOrTruncated: return "Malformed / Truncated"
             }
