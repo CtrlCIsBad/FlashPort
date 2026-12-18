@@ -14,7 +14,8 @@ enum ISOStructureParser {
     static func parse(
         headerData: Data,
         totalByteCount: UInt64,
-        bootCatalogReader: ((UInt64, Int) throws -> Data?)? = nil
+        bootCatalogReader: ((UInt64, Int) throws -> Data?)? = nil,
+        gptArrayReader: ((UInt64, Int) throws -> Data?)? = nil
     ) -> ISOStructuralReport {
         let bytes = [UInt8](headerData)
         var findings: [ISOStructureFinding] = []
@@ -44,7 +45,7 @@ enum ISOStructureParser {
         }
 
         // 3. Inspect GPT header at LBA 1 (offset 512 for 512-byte sectors, or 2048 for 2048-byte sectors)
-        if let gptFinding = inspectGPT(bytes: bytes, totalByteCount: totalByteCount) {
+        if let gptFinding = inspectGPT(bytes: bytes, totalByteCount: totalByteCount, arrayReader: gptArrayReader) {
             findings.append(gptFinding)
         }
 
@@ -644,7 +645,11 @@ enum ISOStructureParser {
 
     // MARK: - GPT Header at offset 512 or 2048
 
-    private static func inspectGPT(bytes: [UInt8], totalByteCount: UInt64) -> ISOStructureFinding? {
+    private static func inspectGPT(
+        bytes: [UInt8],
+        totalByteCount: UInt64,
+        arrayReader: ((UInt64, Int) throws -> Data?)?
+    ) -> ISOStructureFinding? {
         for candidateOffset in [512, 2048] {
             guard candidateOffset + 8 <= bytes.count else { continue }
             guard asciiString(bytes: bytes, start: candidateOffset, length: 8) == "EFI PART" else {
@@ -672,6 +677,7 @@ enum ISOStructureParser {
             let entriesLBA = readUInt64LE(bytes: bytes, offset: candidateOffset + 72) ?? 0
             let partitionCount = readUInt32LE(bytes: bytes, offset: candidateOffset + 80) ?? 0
             let partitionEntrySize = readUInt32LE(bytes: bytes, offset: candidateOffset + 84) ?? 0
+            let expectedArrayCRC = readUInt32LE(bytes: bytes, offset: candidateOffset + 88) ?? 0
             let reserved = readUInt32LE(bytes: bytes, offset: candidateOffset + 20) ?? 1
             let hasDiskGUID = bytes[(candidateOffset + 56)..<(candidateOffset + 72)].contains { $0 != 0 }
             let sectorSize = UInt64(candidateOffset)
@@ -750,23 +756,147 @@ enum ISOStructureParser {
                 )
             }
 
-            return ISOStructureFinding(
-                id: "gpt",
-                kind: .gpt,
-                status: .recognized,
-                summary: "GPT header validated at offset \(candidateOffset).",
-                details: [
-                    String(format: "Revision: 0x%08X", revision),
-                    "Header Size: \(headerSize) bytes (CRC32 valid)",
-                    "Partition Array Declares \(partitionCount) entries; entries were not read",
-                    "Partition Entry Size: \(partitionEntrySize) bytes",
-                    "Current / Backup LBA: \(currentLBA) / \(backupLBA)"
-                ],
-                limitationNote: "GPT header checks only; partition-array entries and contents are not validated; bootability is not determined."
+            return inspectGPTArray(
+                bytes: bytes,
+                arrayReader: arrayReader,
+                headerOffset: candidateOffset,
+                headerSize: headerSize,
+                revision: revision,
+                currentLBA: currentLBA,
+                backupLBA: backupLBA,
+                firstUsableLBA: firstUsableLBA,
+                lastUsableLBA: lastUsableLBA,
+                entriesLBA: entriesLBA,
+                sectorSize: sectorSize,
+                partitionCount: partitionCount,
+                entrySize: partitionEntrySize,
+                arrayBytes: entryArrayBytes,
+                expectedCRC: expectedArrayCRC
             )
         }
 
         return nil
+    }
+
+    private static func inspectGPTArray(
+        bytes: [UInt8],
+        arrayReader: ((UInt64, Int) throws -> Data?)?,
+        headerOffset: Int,
+        headerSize: Int,
+        revision: UInt32,
+        currentLBA: UInt64,
+        backupLBA: UInt64,
+        firstUsableLBA: UInt64,
+        lastUsableLBA: UInt64,
+        entriesLBA: UInt64,
+        sectorSize: UInt64,
+        partitionCount: UInt32,
+        entrySize: UInt32,
+        arrayBytes: UInt64,
+        expectedCRC: UInt32
+    ) -> ISOStructureFinding {
+        let limitation = "Primary GPT entries only; partition contents and backup GPT are not validated; bootability is not determined."
+        func finding(_ status: ISOStructureFinding.FindingStatus, _ summary: String) -> ISOStructureFinding {
+            ISOStructureFinding(
+                id: "gpt", kind: .gpt, status: status, summary: summary,
+                details: ["Header Offset: \(headerOffset)", "Partition Entry Size: \(entrySize) bytes"],
+                limitationNote: limitation
+            )
+        }
+
+        // Bound both slice size and the GUID/range sets independently of untrusted header values.
+        let maxEntries: UInt32 = 16_384
+        let maxArrayBytes: UInt64 = 16 * 1024 * 1024
+        let sliceLimit = 64 * 1024
+        guard partitionCount <= maxEntries, arrayBytes <= maxArrayBytes,
+              entrySize <= UInt32(sliceLimit) else {
+            return finding(.incomplete, "GPT partition array exceeds the inspection limits.")
+        }
+        let (arrayOffset, offsetOverflow) = entriesLBA.multipliedReportingOverflow(by: sectorSize)
+        guard !offsetOverflow else {
+            return finding(.malformedOrTruncated, "GPT partition-array offset overflows.")
+        }
+
+        let size = Int(entrySize)
+        let entriesPerSlice = max(1, sliceLimit / size)
+        var processed = 0
+        var crc: UInt32 = 0xFFFF_FFFF
+        var uniqueGUIDs = Set<Data>()
+        var ranges: [(first: UInt64, last: UInt64)] = []
+        while processed < Int(partitionCount) {
+            let count = min(entriesPerSlice, Int(partitionCount) - processed)
+            let length = count * size
+            let (offset, overflow) = arrayOffset.addingReportingOverflow(UInt64(processed * size))
+            let (end, endOverflow) = offset.addingReportingOverflow(UInt64(length))
+            guard !overflow, !endOverflow else {
+                return finding(.malformedOrTruncated, "GPT partition-array offset overflows.")
+            }
+            let chunk: [UInt8]
+            if end <= UInt64(bytes.count) {
+                chunk = Array(bytes[Int(offset)..<Int(end)])
+            } else {
+                guard let arrayReader else {
+                    return finding(.incomplete, "GPT partition array is outside the captured header and no slice reader is available.")
+                }
+                do {
+                    guard let data = try arrayReader(offset, length) else {
+                        return finding(.incomplete, "GPT partition array could not be read.")
+                    }
+                    guard data.count == length else {
+                        return finding(.malformedOrTruncated, "GPT partition array is truncated.")
+                    }
+                    chunk = Array(data)
+                } catch {
+                    return finding(.incomplete, "GPT partition-array read failed.")
+                }
+            }
+            crc = updateCRC32(crc, bytes: chunk)
+            for index in 0..<count {
+                let start = index * size
+                let typeGUID = chunk[start..<(start + 16)]
+                if !typeGUID.contains(where: { $0 != 0 }) { continue }
+                let uniqueGUID = Data(chunk[(start + 16)..<(start + 32)])
+                guard uniqueGUID.contains(where: { $0 != 0 }) else {
+                    return finding(.malformedOrTruncated, "GPT partition entry has a zero unique GUID.")
+                }
+                guard uniqueGUIDs.insert(uniqueGUID).inserted else {
+                    return finding(.malformedOrTruncated, "GPT partition entries have duplicate unique GUIDs.")
+                }
+                guard let first = readUInt64LE(bytes: chunk, offset: start + 32),
+                      let last = readUInt64LE(bytes: chunk, offset: start + 40),
+                      first <= last, first >= firstUsableLBA, last <= lastUsableLBA else {
+                    return finding(.malformedOrTruncated, "GPT partition entry has an invalid or out-of-range LBA interval.")
+                }
+                ranges.append((first, last))
+            }
+            processed += count
+        }
+        let computedCRC = ~crc
+        guard computedCRC == expectedCRC else {
+            return finding(.malformedOrTruncated, String(
+                format: "GPT partition-array CRC32 mismatch (expected 0x%08X, computed 0x%08X).",
+                expectedCRC, computedCRC
+            ))
+        }
+        ranges.sort { $0.first < $1.first }
+        for index in ranges.indices.dropFirst() {
+            if ranges[index].first <= ranges[index - 1].last {
+                return finding(.malformedOrTruncated, "GPT partition entries overlap.")
+            }
+        }
+        return ISOStructureFinding(
+            id: "gpt", kind: .gpt, status: .recognized,
+            summary: "GPT header and primary partition array validated at offset \(headerOffset).",
+            details: [
+                String(format: "Revision: 0x%08X", revision),
+                "Header Size: \(headerSize) bytes (CRC32 valid)",
+                "Partition Array: \(partitionCount) entries (CRC32 valid)",
+                "Populated Partitions: \(ranges.count)",
+                "Partition Entry Size: \(entrySize) bytes",
+                "Current / Backup LBA: \(currentLBA) / \(backupLBA)"
+            ],
+            limitationNote: limitation
+        )
     }
 
     // MARK: - Safe Binary Helpers
@@ -818,7 +948,11 @@ enum ISOStructureParser {
 
     /// Standard IEEE 802.3 CRC-32 used by GPT headers.
     private static func crc32(_ bytes: [UInt8]) -> UInt32 {
-        var crc: UInt32 = 0xFFFF_FFFF
+        ~updateCRC32(0xFFFF_FFFF, bytes: bytes)
+    }
+
+    private static func updateCRC32(_ initial: UInt32, bytes: [UInt8]) -> UInt32 {
+        var crc = initial
         for byte in bytes {
             crc ^= UInt32(byte)
             for _ in 0..<8 {
@@ -826,6 +960,6 @@ enum ISOStructureParser {
                 crc = (crc >> 1) ^ mask
             }
         }
-        return ~crc
+        return crc
     }
 }

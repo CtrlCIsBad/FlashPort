@@ -161,8 +161,9 @@ final class ISOStructureParserTests: XCTestCase {
         XCTAssertEqual(report.findings.first { $0.kind == .mbr }?.status, .recognized)
         XCTAssertEqual(report.findings.first { $0.kind == .gpt }?.status, .recognized)
         let gpt = report.findings.first { $0.kind == .gpt }
-        XCTAssertTrue(gpt?.details.contains("Partition Array Declares 128 entries; entries were not read") == true)
-        XCTAssertTrue(gpt?.limitationNote.contains("partition-array entries and contents are not validated") == true)
+        XCTAssertTrue(gpt?.details.contains("Partition Array: 128 entries (CRC32 valid)") == true)
+        XCTAssertTrue(gpt?.details.contains("Populated Partitions: 0") == true)
+        XCTAssertTrue(gpt?.limitationNote.contains("backup GPT") == true)
     }
 
     func testProtectiveExtentMayOverlapOrdinaryHybridPartition() {
@@ -190,6 +191,79 @@ final class ISOStructureParserTests: XCTestCase {
 
         XCTAssertEqual(report.overallStatus, .malformedOrTruncated)
         XCTAssertEqual(report.findings.first { $0.kind == .gpt }?.status, .malformedOrTruncated)
+    }
+
+    func testGPTValidatesPopulatedEntriesThroughBoundedSlices() {
+        var image = Data(count: 40_960)
+        writeValidGPTHeader(into: &image, at: 512, partitionCount: 128)
+        writeGPTEntry(into: &image, index: 0, guid: 1, first: 34, last: 40)
+        writeGPTEntry(into: &image, index: 1, guid: 2, first: 41, last: 70)
+        sealGPTArray(in: &image)
+
+        var requests: [(UInt64, Int)] = []
+        let report = ISOStructureParser.parse(
+            headerData: Data(image.prefix(1024)),
+            totalByteCount: UInt64(image.count),
+            gptArrayReader: { offset, length in
+                requests.append((offset, length))
+                return image.subdata(in: Int(offset)..<(Int(offset) + length))
+            }
+        )
+        let finding = report.findings.first { $0.kind == .gpt }
+        XCTAssertEqual(finding?.status, .recognized)
+        XCTAssertTrue(finding?.details.contains("Populated Partitions: 2") == true)
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertEqual(requests.first?.0, 1024)
+        XCTAssertEqual(requests.first?.1, 16_384)
+    }
+
+    func testGPTRejectsArrayCRCMismatch() {
+        var image = Data(count: 40_960)
+        writeValidGPTHeader(into: &image, at: 512, partitionCount: 128)
+        image[1024 + 100] ^= 1 // An unused entry still participates in the CRC.
+        let finding = ISOStructureParser.parse(headerData: image, totalByteCount: UInt64(image.count))
+            .findings.first { $0.kind == .gpt }
+        XCTAssertEqual(finding?.status, .malformedOrTruncated)
+        XCTAssertTrue(finding?.summary.contains("partition-array CRC32 mismatch") == true)
+    }
+
+    func testGPTReportsTruncatedArraySlice() {
+        var image = Data(count: 40_960)
+        writeValidGPTHeader(into: &image, at: 512, partitionCount: 128)
+        let report = ISOStructureParser.parse(
+            headerData: Data(image.prefix(1024)),
+            totalByteCount: UInt64(image.count),
+            gptArrayReader: { _, length in Data(count: length - 1) }
+        )
+        let finding = report.findings.first { $0.kind == .gpt }
+        XCTAssertEqual(finding?.status, .malformedOrTruncated)
+        XCTAssertTrue(finding?.summary.contains("truncated") == true)
+    }
+
+    func testGPTRejectsMalformedAndOutOfRangeEntries() {
+        for (guid, first, last) in [(UInt8(0), UInt64(34), UInt64(40)), (1, 40, 34), (1, 33, 40), (1, 34, 71), (1, 34, UInt64.max)] {
+            var image = Data(count: 40_960)
+            writeValidGPTHeader(into: &image, at: 512, partitionCount: 128)
+            writeGPTEntry(into: &image, index: 0, guid: guid, first: first, last: last)
+            sealGPTArray(in: &image)
+            let finding = ISOStructureParser.parse(headerData: image, totalByteCount: UInt64(image.count))
+                .findings.first { $0.kind == .gpt }
+            XCTAssertEqual(finding?.status, .malformedOrTruncated, "GUID \(guid), range \(first)...\(last)")
+        }
+    }
+
+    func testGPTRejectsDuplicateGUIDsAndOverlappingPartitions() {
+        for duplicate in [true, false] {
+            var image = Data(count: 40_960)
+            writeValidGPTHeader(into: &image, at: 512, partitionCount: 128)
+            writeGPTEntry(into: &image, index: 0, guid: 1, first: 34, last: 45)
+            writeGPTEntry(into: &image, index: 1, guid: duplicate ? 1 : 2, first: 45, last: 50)
+            sealGPTArray(in: &image)
+            let finding = ISOStructureParser.parse(headerData: image, totalByteCount: UInt64(image.count))
+                .findings.first { $0.kind == .gpt }
+            XCTAssertEqual(finding?.status, .malformedOrTruncated)
+            XCTAssertTrue(finding?.summary.contains(duplicate ? "duplicate unique GUIDs" : "overlap") == true)
+        }
     }
 
     func testUnknownNonEmptyImageIsReportedAsUnknown() {
@@ -404,6 +478,7 @@ final class ISOStructureParserTests: XCTestCase {
         image[2048 + 56] = 1 // Non-zero disk GUID
         writeUInt32LE(4, into: &image, at: 2048 + 80)
         writeUInt32LE(128, into: &image, at: 2048 + 84)
+        writeUInt32LE(computeCRC32(Array(image[4096..<4608])), into: &image, at: 2048 + 88)
         let crc = computeCRC32(Array(image[2048..<(2048 + 1024)]))
         writeUInt32LE(crc, into: &image, at: 2048 + 16)
 
@@ -501,6 +576,22 @@ final class ISOStructureParserTests: XCTestCase {
         return catalog
     }
 
+    private func writeGPTEntry(into data: inout Data, index: Int, guid: UInt8, first: UInt64, last: UInt64) {
+        let offset = 1024 + index * 128
+        data[offset] = 1 // Nonzero type GUID
+        data[offset + 16] = guid
+        writeUInt64LE(first, into: &data, at: offset + 32)
+        writeUInt64LE(last, into: &data, at: offset + 40)
+    }
+
+    private func sealGPTArray(in data: inout Data) {
+        let crc = computeCRC32(Array(data[1024..<17_408]))
+        writeUInt32LE(crc, into: &data, at: 512 + 88)
+        writeUInt32LE(0, into: &data, at: 512 + 16)
+        let headerCRC = computeCRC32(Array(data[512..<604]))
+        writeUInt32LE(headerCRC, into: &data, at: 512 + 16)
+    }
+
     private func writeValidGPTHeader(into data: inout Data, at offset: Int, partitionCount: UInt32) {
         data.replaceSubrange(offset..<(offset + 8), with: Data("EFI PART".utf8))
         writeUInt32LE(0x0001_0000, into: &data, at: offset + 8)
@@ -514,6 +605,9 @@ final class ISOStructureParserTests: XCTestCase {
         writeUInt64LE(70, into: &data, at: offset + 48)
         data[offset + 56] = 1 // Non-zero disk GUID
         writeUInt64LE(2, into: &data, at: offset + 72)
+        let arrayStart = offset * 2
+        let arrayEnd = arrayStart + Int(partitionCount) * 128
+        writeUInt32LE(computeCRC32(Array(data[arrayStart..<arrayEnd])), into: &data, at: offset + 88)
 
         let headerSlice = Array(data[offset..<(offset + 92)])
         let crc = computeCRC32(headerSlice)

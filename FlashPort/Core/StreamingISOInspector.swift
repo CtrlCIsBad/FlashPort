@@ -202,6 +202,9 @@ enum StreamingISOInspector {
             totalByteCount: totalBytesRead,
             bootCatalogReader: { offset, length in
                 try reader.readSlice(at: offset, length: length)
+            },
+            gptArrayReader: { offset, length in
+                try reader.readSlice(at: offset, length: length)
             }
         )
 
