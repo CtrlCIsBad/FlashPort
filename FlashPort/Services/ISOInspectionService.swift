@@ -88,7 +88,7 @@ protocol ISOFileDownloading: Sendable {
 
 protocol ISOFileMetadataReading: Sendable {
     func fileTypeValues(for url: URL) throws -> ISOFileTypeMetadata
-    func iCloudValues(for url: URL) throws -> URLResourceValues
+    func iCloudValues(for url: URL) throws -> ISOFileICloudMetadata
     func volumeValues(for url: URL) throws -> URLResourceValues
 }
 
@@ -102,6 +102,11 @@ struct ISOFileTypeMetadata: Sendable {
         self.isPackage = isPackage
         self.isRegularFile = isRegularFile
     }
+}
+
+struct ISOFileICloudMetadata {
+    let classification: ISOCloudClassification
+    let downloadingStatus: URLUbiquitousItemDownloadingStatus?
 }
 
 struct SystemISOFileMetadataReader: ISOFileMetadataReading {
@@ -118,11 +123,21 @@ struct SystemISOFileMetadataReader: ISOFileMetadataReading {
         )
     }
 
-    func iCloudValues(for url: URL) throws -> URLResourceValues {
-        try url.resourceValues(forKeys: [
+    func iCloudValues(for url: URL) throws -> ISOFileICloudMetadata {
+        let values = try url.resourceValues(forKeys: [
             .isUbiquitousItemKey,
             .ubiquitousItemDownloadingStatusKey
         ])
+        let classification: ISOCloudClassification
+        switch values.isUbiquitousItem {
+        case .some(true): classification = .cloud
+        case .some(false): classification = .local
+        case .none: classification = .unknown
+        }
+        return ISOFileICloudMetadata(
+            classification: classification,
+            downloadingStatus: values.ubiquitousItemDownloadingStatus
+        )
     }
 
     func volumeValues(for url: URL) throws -> URLResourceValues {
@@ -146,7 +161,7 @@ struct SystemISOFileReadProbe: ISOFileReadProbing {
 }
 
 private struct CoordinatedISOResourceValues {
-    let iCloud: URLResourceValues
+    let iCloud: ISOFileICloudMetadata
     let volume: URLResourceValues?
 }
 
@@ -337,18 +352,11 @@ struct SystemISOInspectionService: ISOInspecting {
                     }
                 }
 
-                let iCloudValues: URLResourceValues
+                let iCloudValues: ISOFileICloudMetadata
                 do {
                     iCloudValues = try metadataReader.iCloudValues(for: coordinatedURL)
                 } catch {
                     Self.logNSError("iCloud metadata unavailable during validation", error: error, urls: [url, coordinatedURL])
-                    throw error
-                }
-
-                guard iCloudValues.isUbiquitousItem != nil else {
-                    let error = FlashPortError.providerUnavailable(
-                        reason: "The file provider did not report whether the selected ISO is stored in iCloud."
-                    )
                     throw error
                 }
 
@@ -397,15 +405,15 @@ struct SystemISOInspectionService: ISOInspecting {
         let volumeValues = resourceValues.volume
 
         let filename = fallbackFilename
-        let isCloudBacked = iCloudValues.isUbiquitousItem == true
+        let cloudClassification = iCloudValues.classification
         let requiresDownload = Self.requiresDownload(
-            isCloudBacked: isCloudBacked,
-            status: iCloudValues.ubiquitousItemDownloadingStatus
+            isCloudBacked: cloudClassification != .local,
+            status: iCloudValues.downloadingStatus
         )
         let exactByteCount: UInt64? = nil
 
         let providerLabel: String? = {
-            if isCloudBacked {
+            if cloudClassification == .cloud {
                 return "iCloud Drive"
             }
             if volumeValues?.volumeIsRemovable == true,
@@ -421,7 +429,7 @@ struct SystemISOInspectionService: ISOInspecting {
             filename: filename,
             exactByteCount: exactByteCount,
             providerLabel: providerLabel,
-            isCloudBacked: isCloudBacked,
+            cloudClassification: cloudClassification,
             requiresDownload: requiresDownload
         )
     }
@@ -479,9 +487,13 @@ struct SystemISOInspectionService: ISOInspecting {
 
         var report: ISOInspectionReport?
 
-        if metadata.isCloudBacked {
+        if metadata.cloudClassification != .local {
             do {
-                guard try ensureCloudFileAvailable(at: metadata.url, cancellation: cancellation) else {
+                guard try ensureCloudFileAvailable(
+                    at: metadata.url,
+                    classification: metadata.cloudClassification,
+                    cancellation: cancellation
+                ) else {
                     onStageChange(.cancelled)
                     return ISOInspectionReport(
                         filename: metadata.filename,
@@ -773,6 +785,7 @@ struct SystemISOInspectionService: ISOInspecting {
 
     private func ensureCloudFileAvailable(
         at url: URL,
+        classification: ISOCloudClassification,
         cancellation: InspectionCancellationToken
     ) throws -> Bool {
         if cancellation.isCancelled { return false }
@@ -786,6 +799,11 @@ struct SystemISOInspectionService: ISOInspecting {
         case .failed(let reason):
             throw FlashPortError.providerUnavailable(reason: "iCloud download failed: \(reason)")
         case .unavailable:
+            if classification == .unknown {
+                // The provider exposed no download state and classification is unknown.
+                // Try the coordinated read; read/open errors still fail inspection.
+                return !cancellation.isCancelled
+            }
             throw FlashPortError.providerUnavailable(
                 reason: "The file provider did not report the selected ISO's current iCloud download status."
             )

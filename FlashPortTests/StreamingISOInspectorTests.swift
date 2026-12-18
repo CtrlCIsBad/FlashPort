@@ -214,6 +214,7 @@ final class StreamingISOInspectorTests: XCTestCase {
         var fileTypeStatusUnavailable = false
         var reportsPackage = false
         var iCloudStatusUnavailable = false
+        var iCloudClassificationOverride: ISOCloudClassification?
 
         func fileTypeValues(for url: URL) throws -> ISOFileTypeMetadata {
             if reportsPackage {
@@ -232,7 +233,7 @@ final class StreamingISOInspectorTests: XCTestCase {
             return try SystemISOFileMetadataReader().fileTypeValues(for: url)
         }
 
-        func iCloudValues(for url: URL) throws -> URLResourceValues {
+        func iCloudValues(for url: URL) throws -> ISOFileICloudMetadata {
             if iCloudMetadataUnavailable {
                 throw NSError(
                     domain: NSCocoaErrorDomain,
@@ -241,7 +242,13 @@ final class StreamingISOInspectorTests: XCTestCase {
                 )
             }
             if iCloudStatusUnavailable {
-                return URLResourceValues()
+                return ISOFileICloudMetadata(classification: .unknown, downloadingStatus: nil)
+            }
+            if let iCloudClassificationOverride {
+                return ISOFileICloudMetadata(
+                    classification: iCloudClassificationOverride,
+                    downloadingStatus: nil
+                )
             }
             return try SystemISOFileMetadataReader().iCloudValues(for: url)
         }
@@ -471,7 +478,12 @@ final class StreamingISOInspectorTests: XCTestCase {
         let downloader = MockISOFileDownloader(states: [])
         let service = SystemISOInspectionService(
             securityAccess: security,
-            fileDownloader: downloader
+            fileDownloader: downloader,
+            metadataReader: MockISOFileMetadataReader(
+                iCloudMetadataUnavailable: false,
+                volumeMetadataUnavailable: false,
+                iCloudClassificationOverride: .local
+            )
         )
 
         // Reject unsupported file type
@@ -507,6 +519,7 @@ final class StreamingISOInspectorTests: XCTestCase {
         XCTAssertEqual(security.stopCount, 3)
         XCTAssertEqual(downloader.requestCount, 0)
         XCTAssertEqual(downloader.stateReadCount, 0)
+        XCTAssertEqual(metadata.cloudClassification, .local)
     }
 
     func testUnavailableCloudStatusDuringSelectionIsNotTreatedAsDownloaded() {
@@ -672,7 +685,7 @@ final class StreamingISOInspectorTests: XCTestCase {
         XCTAssertFalse(security.isActive(pickedURL))
     }
 
-    func testValidationKeepsUnknownICloudStatusExplicit() throws {
+    func testValidationAcceptsUnknownICloudClassificationAfterSuccessfulReadProbe() throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("FlashPortUnknownICloudStatus-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -689,12 +702,11 @@ final class StreamingISOInspectorTests: XCTestCase {
             )
         )
 
-        XCTAssertThrowsError(try service.validateSelectedISO(at: isoURL)) { error in
-            guard case FlashPortError.providerUnavailable(let reason) = error else {
-                return XCTFail("Expected providerUnavailable for unknown iCloud status, got \(error)")
-            }
-            XCTAssertTrue(reason.contains("whether the selected ISO is stored in iCloud"))
-        }
+        let metadata = try service.validateSelectedISO(at: isoURL)
+
+        XCTAssertEqual(metadata.cloudClassification, .unknown)
+        XCTAssertTrue(metadata.requiresDownload)
+        XCTAssertNil(metadata.providerLabel)
     }
 
     func testValidationOpensCoordinatedURLAndRetainsPickedURL() throws {
@@ -896,7 +908,7 @@ final class StreamingISOInspectorTests: XCTestCase {
             filename: pickedURL.lastPathComponent,
             exactByteCount: UInt64(bytes.count),
             providerLabel: "Files",
-            isCloudBacked: false,
+            cloudClassification: .local,
             requiresDownload: false
         )
 
@@ -929,7 +941,7 @@ final class StreamingISOInspectorTests: XCTestCase {
             filename: "selected.iso",
             exactByteCount: nil,
             providerLabel: nil,
-            isCloudBacked: false,
+            cloudClassification: .local,
             requiresDownload: false
         )
 
@@ -1003,7 +1015,7 @@ final class StreamingISOInspectorTests: XCTestCase {
             filename: pickedURL.lastPathComponent,
             exactByteCount: UInt64(bytes.count),
             providerLabel: "iCloud Drive",
-            isCloudBacked: true,
+            cloudClassification: .cloud,
             requiresDownload: false
         )
 
@@ -1046,7 +1058,7 @@ final class StreamingISOInspectorTests: XCTestCase {
             filename: "cloud.iso",
             exactByteCount: nil,
             providerLabel: "iCloud Drive",
-            isCloudBacked: true,
+            cloudClassification: .cloud,
             requiresDownload: true
         )
 
@@ -1063,7 +1075,7 @@ final class StreamingISOInspectorTests: XCTestCase {
         XCTAssertEqual(security.stopCount, 1)
     }
 
-    func testUnavailableCloudStatusAtInspectionPreventsReadWithoutAssumingDownloaded() {
+    func testConfirmedCloudWithUnavailableStatusPreventsRead() {
         let pickedURL = URL(fileURLWithPath: "/provider/unknown-status.iso")
         let downloader = MockISOFileDownloader(states: [.unavailable])
         var coordinationStarted = false
@@ -1081,7 +1093,7 @@ final class StreamingISOInspectorTests: XCTestCase {
             filename: "unknown-status.iso",
             exactByteCount: nil,
             providerLabel: "iCloud Drive",
-            isCloudBacked: true,
+            cloudClassification: .cloud,
             requiresDownload: true
         )
 
@@ -1097,6 +1109,158 @@ final class StreamingISOInspectorTests: XCTestCase {
         XCTAssertEqual(downloader.requestCount, 0)
         XCTAssertFalse(coordinationStarted)
         XCTAssertEqual(security.stopCount, 1)
+    }
+
+    func testUnknownLocalFileWithUnavailableDownloadStatusFallsBackToCoordinatedRead() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FlashPortUnknownLocalUnavailable-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let pickedURL = tempDir.appendingPathComponent("unknown-local.iso")
+        try Data("readable local file".utf8).write(to: pickedURL)
+        let downloader = MockISOFileDownloader(states: [.unavailable])
+        var coordinationStarted = false
+        let coordinator = MockISOFileCoordinator(accessorURL: pickedURL) { _ in
+            coordinationStarted = true
+        }
+        let service = SystemISOInspectionService(
+            coordinatorFactory: { coordinator },
+            fileDownloader: downloader
+        )
+        let metadata = ISOSelectedFileMetadata(
+            url: pickedURL,
+            filename: pickedURL.lastPathComponent,
+            exactByteCount: nil,
+            providerLabel: nil,
+            cloudClassification: .unknown,
+            requiresDownload: true
+        )
+
+        let report = service.inspectISO(
+            metadata: metadata,
+            cancellation: InspectionCancellationToken(),
+            onStageChange: { _ in }
+        )
+
+        XCTAssertEqual(report.outcome, .completed)
+        XCTAssertEqual(downloader.stateReadCount, 1)
+        XCTAssertTrue(coordinationStarted)
+        XCTAssertNil(metadata.providerLabel)
+    }
+
+    func testUnknownClassificationWithConfirmedDownloadFailurePreventsRead() {
+        let pickedURL = URL(fileURLWithPath: "/provider/unknown-failed.iso")
+        let downloader = MockISOFileDownloader(states: [.failed("download was rejected")])
+        var coordinationStarted = false
+        let coordinator = MockISOFileCoordinator(accessorURL: pickedURL) { _ in
+            coordinationStarted = true
+        }
+        let service = SystemISOInspectionService(
+            coordinatorFactory: { coordinator },
+            fileDownloader: downloader
+        )
+        let metadata = ISOSelectedFileMetadata(
+            url: pickedURL,
+            filename: pickedURL.lastPathComponent,
+            exactByteCount: nil,
+            providerLabel: nil,
+            cloudClassification: .unknown,
+            requiresDownload: true
+        )
+
+        let report = service.inspectISO(
+            metadata: metadata,
+            cancellation: InspectionCancellationToken(),
+            onStageChange: { _ in }
+        )
+
+        XCTAssertEqual(report.outcome, .failed)
+        XCTAssertNil(report.sha256Hex)
+        XCTAssertTrue(report.errorDescription?.contains("download was rejected") == true)
+        XCTAssertFalse(coordinationStarted)
+        XCTAssertEqual(downloader.requestCount, 0)
+    }
+
+    func testUnknownClassificationChecksDownloadStateBeforeStreaming() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FlashPortUnknownCloudCurrent-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let pickedURL = tempDir.appendingPathComponent("unknown-current.iso")
+        try Data("unknown but readable".utf8).write(to: pickedURL)
+        var events: [String] = []
+        let downloader = MockISOFileDownloader(
+            states: [.current],
+            onStateRead: { _, _ in events.append("status") }
+        )
+        let coordinator = MockISOFileCoordinator(accessorURL: pickedURL) { _ in events.append("coordinate") }
+        let service = SystemISOInspectionService(
+            coordinatorFactory: { coordinator },
+            fileDownloader: downloader
+        )
+        let metadata = ISOSelectedFileMetadata(
+            url: pickedURL,
+            filename: pickedURL.lastPathComponent,
+            exactByteCount: nil,
+            providerLabel: nil,
+            cloudClassification: .unknown,
+            requiresDownload: true
+        )
+
+        let report = service.inspectISO(
+            metadata: metadata,
+            cancellation: InspectionCancellationToken(),
+            onStageChange: { _ in }
+        )
+
+        XCTAssertEqual(report.outcome, .completed)
+        XCTAssertEqual(events, ["status", "coordinate"])
+        XCTAssertEqual(downloader.stateReadCount, 1)
+        XCTAssertNil(metadata.providerLabel)
+    }
+
+    func testUnknownClassificationRequestsAndWaitsForDownload() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FlashPortUnknownCloudDownload-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let pickedURL = tempDir.appendingPathComponent("unknown-download.iso")
+        try Data("downloaded unknown provider file".utf8).write(to: pickedURL)
+        var events: [String] = []
+        let downloader = MockISOFileDownloader(
+            states: [.notDownloaded, .notDownloaded, .downloaded],
+            onRequest: { _ in events.append("request") },
+            onStateRead: { _, _ in events.append("status") }
+        )
+        let coordinator = MockISOFileCoordinator(accessorURL: pickedURL) { _ in events.append("coordinate") }
+        let service = SystemISOInspectionService(
+            coordinatorFactory: { coordinator },
+            fileDownloader: downloader,
+            cloudDownloadTimeout: 1,
+            cloudDownloadPollInterval: 0.01
+        )
+        let metadata = ISOSelectedFileMetadata(
+            url: pickedURL,
+            filename: pickedURL.lastPathComponent,
+            exactByteCount: nil,
+            providerLabel: nil,
+            cloudClassification: .unknown,
+            requiresDownload: true
+        )
+
+        let report = service.inspectISO(
+            metadata: metadata,
+            cancellation: InspectionCancellationToken(),
+            onStageChange: { _ in }
+        )
+
+        XCTAssertEqual(report.outcome, .completed)
+        XCTAssertEqual(events, ["status", "request", "status", "status", "coordinate"])
+        XCTAssertEqual(downloader.requestCount, 1)
+        XCTAssertEqual(downloader.stateReadCount, 3)
     }
 
     func testCancellationWhileWaitingForCloudDownloadPreventsCoordinatedRead() {
@@ -1125,7 +1289,7 @@ final class StreamingISOInspectorTests: XCTestCase {
             filename: "cloud.iso",
             exactByteCount: nil,
             providerLabel: "iCloud Drive",
-            isCloudBacked: true,
+            cloudClassification: .cloud,
             requiresDownload: true
         )
 
@@ -1156,7 +1320,7 @@ final class StreamingISOInspectorTests: XCTestCase {
             filename: "stalled.iso",
             exactByteCount: nil,
             providerLabel: "iCloud Drive",
-            isCloudBacked: true,
+            cloudClassification: .cloud,
             requiresDownload: true
         )
 
@@ -1194,7 +1358,7 @@ final class StreamingISOInspectorTests: XCTestCase {
             filename: pickedURL.lastPathComponent,
             exactByteCount: UInt64(bytes.count),
             providerLabel: "iCloud Drive",
-            isCloudBacked: true,
+            cloudClassification: .cloud,
             requiresDownload: true
         )
 

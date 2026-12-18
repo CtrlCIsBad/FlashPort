@@ -111,13 +111,19 @@ struct ISOStructuralReport: Equatable, Sendable {
     let inspectedHeaderBytes: Int
 }
 
+enum ISOCloudClassification: Equatable, Sendable {
+    case local
+    case cloud
+    case unknown
+}
+
 /// Safe user-facing metadata for a selected ISO file (never includes private paths).
 struct ISOSelectedFileMetadata: Equatable, Sendable {
     let url: URL
     let filename: String
     let exactByteCount: UInt64?
     let providerLabel: String?
-    let isCloudBacked: Bool
+    let cloudClassification: ISOCloudClassification
     let requiresDownload: Bool
 }
 

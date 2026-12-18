@@ -49,7 +49,7 @@ final class FlashPortViewModelTests: XCTestCase {
                 filename: url.lastPathComponent,
                 exactByteCount: 40_960,
                 providerLabel: nil,
-                isCloudBacked: false,
+                cloudClassification: .local,
                 requiresDownload: false
             )
         }
@@ -95,7 +95,7 @@ final class FlashPortViewModelTests: XCTestCase {
                 filename: url.lastPathComponent,
                 exactByteCount: 40_960,
                 providerLabel: nil,
-                isCloudBacked: false,
+                cloudClassification: .local,
                 requiresDownload: false
             )
         }
