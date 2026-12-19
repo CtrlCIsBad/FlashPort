@@ -5,19 +5,35 @@ import Foundation
 final class ISO9660FilesystemReader {
     private let reader: ByteChunkReading
     private let volume: ISO9660PrimaryVolumeDescriptor
+    private let supplementaryVolumeDescriptors: [ISO9660SupplementaryVolumeDescriptor]
     private let totalByteCount: UInt64
     private let limits: ISOFilesystemLimits
     private let blockSize: UInt64 = 2048
     private let sliceLimit = 64 * 1024
+    private var activeVolume: ISO9660PrimaryVolumeDescriptor
+    private var activeView: ISO9660FilesystemViewKind = .primary
+    private var suspContext = ISO9660SUSPContext(isPresent: false, skip: 0, rootSystemUseSkip: 0, isRockRidge: false)
 
     private var maximumSliceRead: Int { min(max(0, limits.maximumReadBytes), sliceLimit) }
 
     init(reader: ByteChunkReading, volume: ISO9660PrimaryVolumeDescriptor,
-         totalByteCount: UInt64, limits: ISOFilesystemLimits = .default) {
+         totalByteCount: UInt64, limits: ISOFilesystemLimits = .default,
+         supplementaryVolumeDescriptors: [ISO9660SupplementaryVolumeDescriptor] = []) {
         self.reader = reader
         self.volume = volume
+        self.activeVolume = volume
+        self.supplementaryVolumeDescriptors = supplementaryVolumeDescriptors
         self.totalByteCount = totalByteCount
         self.limits = limits
+    }
+
+    convenience init(reader: ByteChunkReading, report: ISOStructuralReport,
+         totalByteCount: UInt64, limits: ISOFilesystemLimits = .default) throws {
+        guard let volume = report.primaryVolumeDescriptor else {
+            throw ISOFilesystemFailure(.incomplete, "A validated primary ISO 9660 descriptor is required.")
+        }
+        self.init(reader: reader, volume: volume, totalByteCount: totalByteCount, limits: limits,
+                  supplementaryVolumeDescriptors: report.supplementaryVolumeDescriptors)
     }
 
     /// Entries are delivered as validated records are encountered. A failure may
@@ -39,19 +55,124 @@ final class ISO9660FilesystemReader {
         }
         var state = WalkState()
         do {
-            let root = try makeExtent(lba: volume.rootDirectoryExtentLBA,
-                                      length: UInt64(volume.rootDirectoryDataLength),
-                                      attributeBlocks: volume.rootDirectoryExtendedAttributeBlocks)
+            let selection = try selectFilesystemView(state: &state, cancellation: cancellation)
+            activeVolume = selection.volume
+            activeView = selection.selection.view
+            suspContext = selection.susp
+            guard activeVolume.logicalBlockSize == 2048 else {
+                throw ISOFilesystemFailure(.unsupported, "Only 2048-byte ISO logical blocks are supported in the selected filesystem view.")
+            }
+            guard activeVolume.volumeSetSize == 1 && activeVolume.volumeSequenceNumber == 1 else {
+                throw ISOFilesystemFailure(.unsupported, "Multi-volume filesystem views are not supported.")
+            }
+            let root = try makeExtent(lba: activeVolume.rootDirectoryExtentLBA,
+                                      length: UInt64(activeVolume.rootDirectoryDataLength),
+                                      attributeBlocks: activeVolume.rootDirectoryExtendedAttributeBlocks,
+                                      volume: activeVolume)
             state.visitedDirectories[root.byteOffset] = root.byteLength
             try walkDirectory(extents: [root], path: [], depth: 0, state: &state,
-                              cancellation: cancellation, onEntry: onEntry)
+                              cancellation: cancellation, onEntry: onEntry, expectedParentLBA: nil)
+            try validateRelocationRelationships(state)
             if cancellation.isCancelled { throw ISOFilesystemFailure(.cancelled, "ISO filesystem traversal was cancelled.") }
-            return .success(state.entryCount)
+            return .success(state.entryCount, selection: selection.selection)
         } catch let failure as ISOFilesystemFailure {
             return .failure(failure.status, failure.message)
         } catch {
             return .failure(.ioFailure, error.localizedDescription)
         }
+    }
+
+    private struct SelectedView {
+        let volume: ISO9660PrimaryVolumeDescriptor
+        let susp: ISO9660SUSPContext
+        let selection: ISO9660FilesystemViewSelection
+    }
+
+    private func selectFilesystemView(state: inout WalkState,
+                                      cancellation: InspectionCancellationToken) throws -> SelectedView {
+        let root = try makeExtent(lba: volume.rootDirectoryExtentLBA,
+                                  length: UInt64(volume.rootDirectoryDataLength),
+                                  attributeBlocks: volume.rootDirectoryExtendedAttributeBlocks,
+                                  volume: volume)
+        let rootOffset = root.byteOffset
+        let probeLength = min(blockSize, root.byteLength)
+        let budget = probeLength
+        guard maximumSliceRead >= Int(blockSize) else {
+            throw ISOFilesystemFailure(.unsupported, "Configured read limit is smaller than one ISO directory sector.")
+        }
+        guard budget <= limits.maximumMetadataBytes else {
+            throw ISOFilesystemFailure(.unsupported, "ISO metadata byte limit cannot accommodate root directory identification.")
+        }
+        let (rootEnd, rootOverflow) = rootOffset.addingReportingOverflow(probeLength)
+        guard !rootOverflow, rootEnd <= min(totalByteCount, reader.expectedByteCount ?? totalByteCount) else {
+            throw ISOFilesystemFailure(.incomplete, "Root directory data is unavailable for filesystem identification.")
+        }
+        if cancellation.isCancelled { throw ISOFilesystemFailure(.cancelled, "ISO filesystem selection was cancelled.") }
+        guard let rootData = try reader.readSlice(at: rootOffset, length: Int(probeLength)), rootData.count == Int(probeLength) else {
+            throw ISOFilesystemFailure(.incomplete, "Root directory data is truncated during filesystem identification.")
+        }
+        if cancellation.isCancelled { throw ISOFilesystemFailure(.cancelled, "ISO filesystem selection was cancelled.") }
+        state.metadataBytes = budget
+        let bytes = Array(rootData)
+        let firstLength = Int(bytes[0])
+        guard firstLength >= 34, firstLength <= bytes.count else {
+            throw ISOFilesystemFailure(.malformed, "Root directory current record is invalid during filesystem identification.")
+        }
+        let rootRecord = try parseRecord(bytes, start: 0, length: firstLength, volume: volume, view: .primary)
+        guard rootRecord.specialIdentifier == 0, rootRecord.type == .directory, rootRecord.flags == 0x02 else {
+            throw ISOFilesystemFailure(.malformed, "Root directory does not begin with a valid current-directory record.")
+        }
+        var diagnostics: [String] = []
+        var extensionIssues: [ISO9660FilesystemExtensionIssue] = []
+        var degraded = false
+        var selectedSUSP = ISO9660SUSPContext(isPresent: false, skip: 0, rootSystemUseSkip: 0, isRockRidge: false)
+        do {
+            selectedSUSP = try ISO9660SUSPParser.detectRockRidge(
+                systemUse: rootRecord.systemUse, reader: reader, volume: volume,
+                totalByteCount: totalByteCount, limits: limits, metadataBytes: &state.metadataBytes,
+                cancellation: cancellation
+            )
+        } catch let failure as ISOFilesystemFailure {
+            if failure.status == .cancelled { throw failure }
+            diagnostics.append("Rock Ridge identification failed: \(failure.message)")
+            extensionIssues.append(ISO9660FilesystemExtensionIssue(extensionName: "Rock Ridge", status: failure.status, message: failure.message))
+            degraded = true
+        }
+        for descriptor in supplementaryVolumeDescriptors where descriptor.status != .success {
+            let message = descriptor.message ?? "A supplementary volume descriptor is unavailable or unsupported."
+            diagnostics.append(message)
+            extensionIssues.append(ISO9660FilesystemExtensionIssue(extensionName: "Joliet", status: descriptor.status, message: message))
+            degraded = true
+        }
+        if selectedSUSP.isPresent && !selectedSUSP.isRockRidge {
+            let message = "SUSP is present but no supported Rock Ridge extension was identified; no Rock Ridge view was selected."
+            diagnostics.append(message)
+            extensionIssues.append(ISO9660FilesystemExtensionIssue(extensionName: "Rock Ridge", status: .unsupported, message: message))
+            degraded = true
+        }
+        if selectedSUSP.isRockRidge {
+            return SelectedView(volume: volume, susp: selectedSUSP,
+                                selection: ISO9660FilesystemViewSelection(view: .rockRidge, diagnostics: diagnostics,
+                                    isDegraded: degraded, extensionIssues: extensionIssues))
+        }
+        let validJoliet = supplementaryVolumeDescriptors
+            .filter { $0.status == .success && $0.metadata != nil && ["%/E", "%/C", "%/@"].contains($0.escapeSequence) }
+            .sorted { jolietRank($0.escapeSequence) > jolietRank($1.escapeSequence) }
+        if let joliet = validJoliet.first, let metadata = joliet.metadata {
+            return SelectedView(volume: metadata, susp: selectedSUSP,
+                                selection: ISO9660FilesystemViewSelection(view: .joliet, diagnostics: diagnostics,
+                                    isDegraded: degraded, extensionIssues: extensionIssues))
+        }
+        if supplementaryVolumeDescriptors.contains(where: { $0.status != .success }) {
+            diagnostics.append("Using the primary ISO 9660 view because no valid supported Joliet descriptor is available.")
+        }
+        return SelectedView(volume: volume, susp: selectedSUSP,
+                            selection: ISO9660FilesystemViewSelection(view: .primary, diagnostics: diagnostics,
+                                isDegraded: degraded, extensionIssues: extensionIssues))
+    }
+
+    private func jolietRank(_ escape: String) -> Int {
+        switch escape { case "%/E": return 3; case "%/C": return 2; case "%/@": return 1; default: return 0 }
     }
 
     /// Reads at most the configured cap (and never more than 64 KiB) from a
@@ -60,15 +181,16 @@ final class ISO9660FilesystemReader {
                        cancellation: InspectionCancellationToken) -> ISOFilesystemReadResult<Data> {
         if cancellation.isCancelled { return .failure(.cancelled, "ISO filesystem read was cancelled.") }
         guard entry.type == .regularFile else {
-            return .failure(.unsupported, "A directory cannot be read as file data.")
+            return .failure(.unsupported, "Only regular files can be read as file data; directories and symbolic links are not followed.")
         }
-        guard volume.logicalBlockSize == 2048, volume.volumeSetSize == 1, volume.volumeSequenceNumber == 1 else {
+        let entryVolume = entry.sourceVolume ?? volume
+        guard entryVolume.logicalBlockSize == 2048, entryVolume.volumeSetSize == 1, entryVolume.volumeSequenceNumber == 1 else {
             return .failure(.unsupported, "File range reading requires a single-volume 2048-byte ISO 9660 layout.")
         }
         guard length >= 0, length <= maximumSliceRead else {
             return .failure(.unsupported, "Requested read exceeds the configured per-read limit.")
         }
-        let validation = validateFileExtents(entry.extents, logicalSize: entry.logicalSize)
+        let validation = validateFileExtents(entry.extents, logicalSize: entry.logicalSize, volume: entryVolume)
         guard validation.status == .success else {
             return .failure(validation.status, validation.message ?? "File extents are invalid.")
         }
@@ -94,7 +216,7 @@ final class ISO9660FilesystemReader {
                 let (physical, addOverflow) = extent.byteOffset.addingReportingOverflow(filePosition)
                 let (physicalEnd, endOverflow) = physical.addingReportingOverflow(take)
                 let available = availableSourceByteCount
-                let volumeBytes = volumeByteCount
+                let volumeBytes = UInt64(entryVolume.volumeSpaceSizeInBlocks) * blockSize
                 guard !addOverflow, !endOverflow, physicalEnd <= volumeBytes else {
                     throw ISOFilesystemFailure(.malformed, "Extent range arithmetic overflowed or exceeds declared volume bounds.")
                 }
@@ -125,6 +247,9 @@ final class ISO9660FilesystemReader {
         var entryCount = 0
         var metadataBytes: UInt64 = 0
         var visitedDirectories: [UInt64: UInt64] = [:]
+        var relocationLinks: [UInt32: UInt32] = [:]
+        var relocatedRecords: [UInt32: UInt64] = [:]
+        var resolvedRelocations: [UInt32: UInt64] = [:]
     }
 
     private struct ParsedRecord {
@@ -137,23 +262,27 @@ final class ISO9660FilesystemReader {
         let flags: UInt8
         let fileUnitSize: UInt8
         let interleaveGap: UInt8
+        let systemUse: [UInt8]
     }
 
     private struct PendingFile {
         let identifier: String
-        let component: ISO9660PathComponent
+        var component: ISO9660PathComponent
+        var alternateName: String?
+        var posixMetadata: ISO9660POSIXMetadata?
         var extents: [ISO9660Extent]
         var size: UInt64
         let consistencyFlags: UInt8
         var unsupportedFlags: UInt8
     }
 
-    private var volumeByteCount: UInt64 { UInt64(volume.volumeSpaceSizeInBlocks) * blockSize }
+    private var volumeByteCount: UInt64 { UInt64(activeVolume.volumeSpaceSizeInBlocks) * blockSize }
     private var availableSourceByteCount: UInt64 { min(totalByteCount, reader.expectedByteCount ?? totalByteCount) }
 
     private func walkDirectory(extents: [ISO9660Extent], path: [ISO9660PathComponent], depth: Int,
                                state: inout WalkState, cancellation: InspectionCancellationToken,
-                               onEntry: (ISO9660FilesystemEntry) -> Void) throws {
+                               onEntry: (ISO9660FilesystemEntry) -> Void,
+                               expectedParentLBA: UInt32?) throws {
         if cancellation.isCancelled { throw ISOFilesystemFailure(.cancelled, "ISO filesystem traversal was cancelled.") }
         guard depth <= limits.maximumDepth else { throw ISOFilesystemFailure(.unsupported, "ISO directory depth limit exceeded.") }
         guard extents.count == 1 else { throw ISOFilesystemFailure(.unsupported, "Multi-extent directories are not supported.") }
@@ -214,7 +343,7 @@ final class ISO9660FilesystemReader {
                       local + recordLength <= data.count else {
                     throw ISOFilesystemFailure(.malformed, "Directory record is truncated or crosses a logical-sector boundary.")
                 }
-                let record = try parseRecord(data, start: local, length: recordLength)
+                let record = try parseRecord(data, start: local, length: recordLength, volume: activeVolume, view: activeView)
                 local += recordLength
                 cursor += UInt64(recordLength)
                 if record.flags & 0x60 != 0 {
@@ -223,10 +352,33 @@ final class ISO9660FilesystemReader {
                 if record.fileUnitSize != 0 || record.interleaveGap != 0 {
                     throw ISOFilesystemFailure(.unsupported, "Interleaved ISO directory entries are not supported.")
                 }
-                guard record.volumeSequence == volume.volumeSequenceNumber else {
+                guard record.volumeSequence == activeVolume.volumeSequenceNumber else {
                     throw ISOFilesystemFailure(.unsupported, "Directory entry references a different volume sequence.")
                 }
                 if let specialIdentifier = record.specialIdentifier {
+                    var specialAttributes = ISO9660RockRidgeAttributes()
+                    if activeView == .rockRidge, suspContext.isPresent {
+                        let rootIndicator = specialIdentifier == 0 && depth == 0
+                        specialAttributes = try ISO9660SUSPParser.parse(systemUse: record.systemUse,
+                            skip: rootIndicator ? suspContext.rootSystemUseSkip : suspContext.skip,
+                            reader: reader, volume: activeVolume,
+                            totalByteCount: totalByteCount, limits: limits,
+                            metadataBytes: &state.metadataBytes, cancellation: cancellation)
+                    }
+                    if specialIdentifier == 1, let expectedParentLBA {
+                        guard specialAttributes.parentLinkLBA == expectedParentLBA else {
+                            throw ISOFilesystemFailure(.malformed, "Rock Ridge relocated directory has a missing or incorrect PL parent link.")
+                        }
+                    } else if specialAttributes.parentLinkLBA != nil {
+                        throw ISOFilesystemFailure(.malformed, "Rock Ridge PL appears without a matching CL logical parent.")
+                    }
+                    if specialAttributes.childLinkLBA != nil || specialAttributes.isRelocated
+                        || specialAttributes.symbolicLinkTarget != nil || specialAttributes.hasDeviceNumber {
+                        throw ISOFilesystemFailure(.malformed, "Rock Ridge relocation or special-file metadata appears on a current/parent record.")
+                    }
+                    if let mode = specialAttributes.posixMode, mode & 0xf000 != 0x4000 {
+                        throw ISOFilesystemFailure(.malformed, "Rock Ridge PX metadata on a current/parent record is not a directory.")
+                    }
                     guard record.flags == 0x02, !record.multiExtent else {
                         throw ISOFilesystemFailure(.malformed, "Current/parent directory record has invalid flags.")
                     }
@@ -247,26 +399,47 @@ final class ISO9660FilesystemReader {
                     throw ISOFilesystemFailure(.malformed, "Directory is missing its initial current/parent records.")
                 }
                 let type = record.type
+                var rr = ISO9660RockRidgeAttributes()
+                if activeView == .rockRidge, suspContext.isPresent {
+                    rr = try ISO9660SUSPParser.parse(systemUse: record.systemUse, skip: suspContext.skip,
+                                                     reader: reader, volume: activeVolume, totalByteCount: totalByteCount,
+                                                     limits: limits, metadataBytes: &state.metadataBytes,
+                                                     cancellation: cancellation)
+                }
+                try validateRockRidgeAttributes(type: type, multiExtent: record.multiExtent, attributes: rr)
+                if rr.isRelocated {
+                    guard pending == nil else { throw ISOFilesystemFailure(.malformed, "Rock Ridge RE interrupts a pending multi-extent file sequence.") }
+                    guard record.extent.byteLength > 0 else { throw ISOFilesystemFailure(.malformed, "Rock Ridge RE marks a zero-length directory.") }
+                    guard state.relocatedRecords[record.extent.logicalBlockAddress] == nil else {
+                        throw ISOFilesystemFailure(.malformed, "Multiple Rock Ridge RE records identify the same relocated directory.")
+                    }
+                    state.relocatedRecords[record.extent.logicalBlockAddress] = record.extent.byteLength
+                    continue
+                }
                 if let current = pending {
                     guard type == .regularFile, current.identifier == identifier else {
                         throw ISOFilesystemFailure(.malformed, "Multi-extent file sections are not consecutive or have inconsistent identity/flags.")
                     }
-                    try append(record.extent, flags: record.flags, to: &pending)
+                    try append(record.extent, flags: record.flags, attributes: rr, to: &pending)
                     if !record.multiExtent, let completed = pending {
                         pending = nil
                         try validateSupportedFileFlags(completed.unsupportedFlags)
                         try emit(type: .regularFile, component: completed.component, extents: completed.extents,
                                  size: completed.size, path: path, depth: depth, siblingNames: &childNames, state: &state,
-                                 cancellation: cancellation, onEntry: onEntry)
+                                 cancellation: cancellation, onEntry: onEntry, posixMode: completed.posixMetadata?.mode,
+                                 posixMetadata: completed.posixMetadata)
                     }
                     continue
                 }
                 if type == .directory && record.multiExtent {
                     throw ISOFilesystemFailure(.unsupported, "Multi-extent directories are not supported.")
                 }
-                let component = try ISO9660PathComponent(identifier: identifier)
+                let visibleIdentifier = rr.alternateName ?? identifier
+                let component = try ISO9660PathComponent(identifier: visibleIdentifier,
+                    normalizeVersionSuffix: activeView != .rockRidge || rr.alternateName == nil)
                 if type == .regularFile && record.multiExtent {
                     pending = PendingFile(identifier: identifier, component: component, extents: [record.extent],
+                                          alternateName: rr.alternateName, posixMetadata: rr.posixMetadata,
                                           // 0x0f contains the identity/interpretation flags; protection (0x10)
                                           // is tracked separately and the multi-extent bit (0x80) terminates the run.
                                           size: record.extent.byteLength, consistencyFlags: record.flags & 0x0f,
@@ -274,8 +447,37 @@ final class ISO9660FilesystemReader {
                     continue
                 }
                 try validateSupportedFileFlags(record.flags)
-                try emit(type: type, component: component, extents: [record.extent], size: record.extent.byteLength,
-                         path: path, depth: depth, siblingNames: &childNames, state: &state, cancellation: cancellation, onEntry: onEntry)
+                if let mode = rr.posixMode {
+                    let fileType = mode & 0xf000
+                    let expected: UInt32 = type == .directory ? 0x4000 : (rr.symbolicLinkTarget != nil ? 0xa000 : 0x8000)
+                    guard fileType == expected else {
+                        throw ISOFilesystemFailure(.unsupported, "Rock Ridge PX identifies an unsupported or inconsistent special file type.")
+                    }
+                }
+                if type == .directory, record.extent.byteLength == 0, rr.childLinkLBA == nil {
+                    throw ISOFilesystemFailure(.malformed, "ISO directory has zero length and no Rock Ridge relocation target.")
+                }
+                let entryExtent: ISO9660Extent
+                if let childLBA = rr.childLinkLBA {
+                    guard childLBA < activeVolume.volumeSpaceSizeInBlocks else {
+                        throw ISOFilesystemFailure(.malformed, "Rock Ridge CL target is outside the declared volume.")
+                    }
+                    guard state.relocationLinks[childLBA] == nil else {
+                        throw ISOFilesystemFailure(.malformed, "Rock Ridge CL target is referenced more than once.")
+                    }
+                    state.relocationLinks[childLBA] = extents[0].logicalBlockAddress
+                    entryExtent = try relocatedDirectoryExtent(lba: childLBA, state: &state, cancellation: cancellation)
+                    state.resolvedRelocations[childLBA] = entryExtent.byteLength
+                } else { entryExtent = record.extent }
+                let emittedType: ISO9660EntryType = rr.symbolicLinkTarget == nil ? type : .symbolicLink
+                guard rr.symbolicLinkTarget == nil || type == .regularFile else {
+                    throw ISOFilesystemFailure(.malformed, "Rock Ridge SL is attached to a non-regular ISO directory record.")
+                }
+                try emit(type: emittedType, component: component, extents: [entryExtent], size: entryExtent.byteLength,
+                         path: path, depth: depth, siblingNames: &childNames, state: &state, cancellation: cancellation,
+                         onEntry: onEntry, symbolicLinkTarget: rr.symbolicLinkTarget, posixMode: rr.posixMode,
+                         posixMetadata: rr.posixMetadata,
+                         parentDirectoryLBA: rr.childLinkLBA == nil ? nil : extents[0].logicalBlockAddress)
             }
             if local == data.count && data.count == 0 { break }
         }
@@ -287,7 +489,10 @@ final class ISO9660FilesystemReader {
 
     private func emit(type: ISO9660EntryType, component: ISO9660PathComponent, extents: [ISO9660Extent], size: UInt64,
                       path: [ISO9660PathComponent], depth: Int, siblingNames: inout Set<String>, state: inout WalkState,
-                      cancellation: InspectionCancellationToken, onEntry: (ISO9660FilesystemEntry) -> Void) throws {
+                      cancellation: InspectionCancellationToken, onEntry: (ISO9660FilesystemEntry) -> Void,
+                      symbolicLinkTarget: String? = nil, posixMode: UInt32? = nil,
+                      posixMetadata: ISO9660POSIXMetadata? = nil,
+                      parentDirectoryLBA: UInt32? = nil) throws {
         guard extents.count <= limits.maximumExtentCount else { throw ISOFilesystemFailure(.unsupported, "ISO extent count limit exceeded.") }
         let fullPath = path + [component]
         let pathText = fullPath.map(\.normalizedIdentifier).joined(separator: "/")
@@ -296,7 +501,10 @@ final class ISO9660FilesystemReader {
         guard siblingNames.insert(key).inserted else { throw ISOFilesystemFailure(.malformed, "Duplicate normalized ISO path: \(pathText).") }
         guard state.entryCount < limits.maximumEntryCount else { throw ISOFilesystemFailure(.unsupported, "ISO entry count limit exceeded.") }
         state.entryCount += 1
-        let entry = ISO9660FilesystemEntry(path: fullPath, type: type, logicalSize: size, extents: extents)
+        let entry = ISO9660FilesystemEntry(path: fullPath, type: type, logicalSize: size, extents: extents,
+                                           symbolicLinkTarget: symbolicLinkTarget, posixMode: posixMode,
+                                           posixMetadata: posixMetadata,
+                                           sourceVolume: activeVolume)
         if type == .directory {
             guard extents[0].byteLength > 0 else { throw ISOFilesystemFailure(.malformed, "ISO directory \(pathText) has zero length.") }
             if let priorLength = state.visitedDirectories[extents[0].byteOffset] {
@@ -311,22 +519,127 @@ final class ISO9660FilesystemReader {
         if cancellation.isCancelled { throw ISOFilesystemFailure(.cancelled, "ISO filesystem traversal was cancelled.") }
         if type == .directory {
             try walkDirectory(extents: extents, path: fullPath, depth: depth + 1, state: &state,
-                              cancellation: cancellation, onEntry: onEntry)
+                              cancellation: cancellation, onEntry: onEntry, expectedParentLBA: parentDirectoryLBA)
         }
     }
 
-    private func append(_ extent: ISO9660Extent, flags: UInt8, to pending: inout PendingFile?) throws {
+    private func relocatedDirectoryExtent(lba: UInt32, state: inout WalkState,
+                                          cancellation: InspectionCancellationToken) throws -> ISO9660Extent {
+        let (offset, overflow) = UInt64(lba).multipliedReportingOverflow(by: blockSize)
+        let (end, endOverflow) = offset.addingReportingOverflow(blockSize)
+        let (budget, budgetOverflow) = state.metadataBytes.addingReportingOverflow(blockSize)
+        guard !overflow, !endOverflow, end <= volumeByteCount else {
+            throw ISOFilesystemFailure(.malformed, "Rock Ridge CL target is outside volume bounds.")
+        }
+        guard end <= availableSourceByteCount else { throw ISOFilesystemFailure(.incomplete, "Rock Ridge CL target is truncated.") }
+        guard !budgetOverflow, budget <= limits.maximumMetadataBytes else {
+            throw ISOFilesystemFailure(.unsupported, "ISO metadata byte limit exceeded while resolving a Rock Ridge CL target.")
+        }
+        guard maximumSliceRead >= Int(blockSize) else {
+            throw ISOFilesystemFailure(.unsupported, "Configured read limit cannot resolve a Rock Ridge CL target.")
+        }
+        if cancellation.isCancelled { throw ISOFilesystemFailure(.cancelled, "Rock Ridge relocation resolution was cancelled.") }
+        guard let data = try reader.readSlice(at: offset, length: Int(blockSize)), data.count == Int(blockSize) else {
+            throw ISOFilesystemFailure(.incomplete, "Rock Ridge CL target directory record is truncated.")
+        }
+        if cancellation.isCancelled { throw ISOFilesystemFailure(.cancelled, "Rock Ridge relocation resolution was cancelled.") }
+        state.metadataBytes = budget
+        let bytes = Array(data)
+        let length = Int(bytes[0])
+        guard length >= 34, length <= bytes.count else { throw ISOFilesystemFailure(.malformed, "Rock Ridge CL target has an invalid current directory record.") }
+        let dot = try parseRecord(bytes, start: 0, length: length, volume: activeVolume, view: activeView)
+        guard dot.specialIdentifier == 0, dot.type == .directory, dot.extent.logicalBlockAddress == lba,
+              dot.extent.byteLength > 0 else {
+            throw ISOFilesystemFailure(.malformed, "Rock Ridge CL target does not identify a nonempty directory.")
+        }
+        return dot.extent
+    }
+
+    private func append(_ extent: ISO9660Extent, flags: UInt8, attributes: ISO9660RockRidgeAttributes,
+                        to pending: inout PendingFile?) throws {
         guard var value = pending else { throw ISOFilesystemFailure(.malformed, "Invalid multi-extent state.") }
+        guard attributes.symbolicLinkTarget == nil, attributes.childLinkLBA == nil,
+              attributes.parentLinkLBA == nil, !attributes.isRelocated, !attributes.hasDeviceNumber else {
+            throw ISOFilesystemFailure(.malformed, "Rock Ridge SL, CL, PL, RE, or device metadata is incompatible with a multi-extent file.")
+        }
+        if let mode = attributes.posixMode, mode & 0xf000 != 0x8000 {
+            throw ISOFilesystemFailure(.malformed, "Multi-extent file section has incompatible Rock Ridge PX file type metadata.")
+        }
         guard flags & 0x0f == value.consistencyFlags else {
             throw ISOFilesystemFailure(.malformed, "Multi-extent file sections have inconsistent existence, directory, associated-file, or record flags.")
         }
         guard value.extents.count < limits.maximumExtentCount else { throw ISOFilesystemFailure(.unsupported, "ISO extent count limit exceeded.") }
         let (size, overflow) = value.size.addingReportingOverflow(extent.byteLength)
         guard !overflow else { throw ISOFilesystemFailure(.malformed, "Multi-extent file size overflowed.") }
+        if let alternateName = attributes.alternateName {
+            guard value.alternateName == nil || value.alternateName == alternateName else {
+                throw ISOFilesystemFailure(.malformed, "Multi-extent file sections have inconsistent Rock Ridge NM names.")
+            }
+            value.alternateName = alternateName
+            value.component = try ISO9660PathComponent(identifier: alternateName, normalizeVersionSuffix: false)
+        }
+        if let posixMetadata = attributes.posixMetadata {
+            guard value.posixMetadata == nil || value.posixMetadata == posixMetadata else {
+                throw ISOFilesystemFailure(.malformed, "Multi-extent file sections have inconsistent Rock Ridge PX metadata.")
+            }
+            value.posixMetadata = posixMetadata
+        }
         value.size = size
         value.extents.append(extent)
         value.unsupportedFlags |= flags & 0x1d
         pending = value
+    }
+
+    private func validateRockRidgeAttributes(type: ISO9660EntryType, multiExtent: Bool,
+                                             attributes: ISO9660RockRidgeAttributes) throws {
+        guard attributes.parentLinkLBA == nil else {
+            throw ISOFilesystemFailure(.malformed, "Rock Ridge PL appears outside a parent directory record.")
+        }
+        if attributes.hasDeviceNumber {
+            throw ISOFilesystemFailure(.unsupported, "Rock Ridge device-number metadata identifies an unsupported special file.")
+        }
+        if attributes.childLinkLBA != nil, type != .directory {
+            throw ISOFilesystemFailure(.malformed, "Rock Ridge CL appears on a non-directory entry.")
+        }
+        if attributes.isRelocated, (type != .directory || multiExtent || attributes.childLinkLBA != nil) {
+            throw ISOFilesystemFailure(.malformed, "Rock Ridge RE is incompatible with this directory record.")
+        }
+        if attributes.symbolicLinkTarget != nil,
+           (type != .regularFile || multiExtent || attributes.childLinkLBA != nil || attributes.isRelocated) {
+            throw ISOFilesystemFailure(.malformed, "Rock Ridge SL is incompatible with this directory record.")
+        }
+        if let mode = attributes.posixMode {
+            switch mode & 0xf000 {
+            case 0x8000:
+                guard type == .regularFile, attributes.symbolicLinkTarget == nil else {
+                    throw ISOFilesystemFailure(.malformed, "Rock Ridge PX regular-file mode conflicts with other entry metadata.")
+                }
+            case 0x4000:
+                guard type == .directory, attributes.symbolicLinkTarget == nil else {
+                    throw ISOFilesystemFailure(.malformed, "Rock Ridge PX directory mode conflicts with other entry metadata.")
+                }
+            case 0xa000:
+                guard type == .regularFile, attributes.symbolicLinkTarget != nil, !multiExtent else {
+                    throw ISOFilesystemFailure(.malformed, "Rock Ridge PX symbolic-link mode requires one compatible SL entry.")
+                }
+            default:
+                throw ISOFilesystemFailure(.unsupported, "Rock Ridge PX identifies an unsupported special file type.")
+            }
+        }
+    }
+
+    private func validateRelocationRelationships(_ state: WalkState) throws {
+        let linkedTargets = Set(state.relocationLinks.keys)
+        let relocatedTargets = Set(state.relocatedRecords.keys)
+        let resolvedTargets = Set(state.resolvedRelocations.keys)
+        guard linkedTargets == relocatedTargets, linkedTargets == resolvedTargets else {
+            throw ISOFilesystemFailure(.malformed, "Rock Ridge CL and RE relocation records are orphaned or inconsistent.")
+        }
+        for target in linkedTargets {
+            guard state.relocatedRecords[target] == state.resolvedRelocations[target] else {
+                throw ISOFilesystemFailure(.malformed, "Rock Ridge CL target length conflicts with its RE directory record.")
+            }
+        }
     }
 
     private func validateSupportedFileFlags(_ flags: UInt8) throws {
@@ -344,13 +657,14 @@ final class ISO9660FilesystemReader {
         }
     }
 
-    private func validateFileExtents(_ extents: [ISO9660Extent], logicalSize: UInt64) -> ISOFilesystemReadResult<Void> {
+    private func validateFileExtents(_ extents: [ISO9660Extent], logicalSize: UInt64,
+                                     volume selectedVolume: ISO9660PrimaryVolumeDescriptor) -> ISOFilesystemReadResult<Void> {
         guard !extents.isEmpty else { return .failure(.malformed, "Regular file has no extents.") }
         guard extents.count <= limits.maximumExtentCount else {
             return .failure(.unsupported, "ISO extent count limit exceeded.")
         }
         let available = availableSourceByteCount
-        let volumeBytes = volumeByteCount
+        let volumeBytes = UInt64(selectedVolume.volumeSpaceSizeInBlocks) * blockSize
         var summedLength: UInt64 = 0
         var exceedsAvailableSource = false
         for extent in extents {
@@ -376,7 +690,9 @@ final class ISO9660FilesystemReader {
         return .success(())
     }
 
-    private func parseRecord(_ bytes: [UInt8], start: Int, length: Int) throws -> ParsedRecord {
+    private func parseRecord(_ bytes: [UInt8], start: Int, length: Int,
+                             volume selectedVolume: ISO9660PrimaryVolumeDescriptor,
+                             view: ISO9660FilesystemViewKind) throws -> ParsedRecord {
         guard length >= 34 else { throw ISOFilesystemFailure(.malformed, "Directory record is shorter than the fixed fields.") }
         guard length % 2 == 0 else { throw ISOFilesystemFailure(.malformed, "ISO directory record length must be even.") }
         let attrLength = bytes[start + 1]
@@ -406,6 +722,20 @@ final class ISO9660FilesystemReader {
         if idLength == 1 && (identifierBytes[0] == 0 || identifierBytes[0] == 1) {
             identifier = nil
             specialIdentifier = identifierBytes[0]
+        } else if view == .joliet {
+            guard idLength % 2 == 0 else { throw ISOFilesystemFailure(.malformed, "Joliet identifier has an odd UCS-2 byte length.") }
+            var scalars = String.UnicodeScalarView()
+            var i = 0
+            while i < identifierBytes.count {
+                let value = UInt16(identifierBytes[i]) << 8 | UInt16(identifierBytes[i + 1])
+                guard !(0xd800...0xdfff).contains(value), value != 0, value >= 0x20, value != 0x7f,
+                      let scalar = UnicodeScalar(UInt32(value)) else {
+                    throw ISOFilesystemFailure(.malformed, "Joliet identifier contains invalid UCS-2 encoding or control characters.")
+                }
+                scalars.append(scalar); i += 2
+            }
+            identifier = String(scalars)
+            specialIdentifier = nil
         } else {
             guard identifierBytes.allSatisfy({ $0 >= 0x20 && $0 <= 0x7e }) else {
                 throw ISOFilesystemFailure(.unsupported, "Non-ASCII ISO identifiers are not supported.")
@@ -421,23 +751,24 @@ final class ISO9660FilesystemReader {
         if specialIdentifier != nil, flags != 0x02 {
             throw ISOFilesystemFailure(.malformed, "Current/parent directory record has invalid flags.")
         }
-        if isDirectory && sizeLE == 0 {
-            throw ISOFilesystemFailure(.malformed, "ISO directory record has zero length.")
-        }
-        let extent = try makeExtent(lba: extentLE, length: UInt64(sizeLE), attributeBlocks: attrLength)
+        let extent = try makeExtent(lba: extentLE, length: UInt64(sizeLE), attributeBlocks: attrLength, volume: selectedVolume)
+        let systemUseStart = idStart + idLength + padding
+        guard systemUseStart <= start + length else { throw ISOFilesystemFailure(.malformed, "Directory record system-use area begins beyond its end.") }
         return ParsedRecord(identifier: identifier, specialIdentifier: specialIdentifier,
                             type: isDirectory ? .directory : .regularFile,
                             multiExtent: flags & 0x80 != 0, extent: extent,
                             volumeSequence: sequenceLE, flags: flags,
-                            fileUnitSize: bytes[start + 26], interleaveGap: bytes[start + 27])
+                            fileUnitSize: bytes[start + 26], interleaveGap: bytes[start + 27],
+                            systemUse: Array(bytes[systemUseStart..<(start + length)]))
     }
 
-    private func makeExtent(lba: UInt32, length: UInt64, attributeBlocks: UInt8) throws -> ISO9660Extent {
+    private func makeExtent(lba: UInt32, length: UInt64, attributeBlocks: UInt8,
+                            volume selectedVolume: ISO9660PrimaryVolumeDescriptor? = nil) throws -> ISO9660Extent {
         let (base, mulOverflow) = UInt64(lba).multipliedReportingOverflow(by: blockSize)
         let (attributes, attrOverflow) = UInt64(attributeBlocks).multipliedReportingOverflow(by: blockSize)
         let (offset, addOverflow) = base.addingReportingOverflow(attributes)
         let (end, endOverflow) = offset.addingReportingOverflow(length)
-        let volumeBytes = UInt64(volume.volumeSpaceSizeInBlocks).multipliedReportingOverflow(by: blockSize)
+        let volumeBytes = UInt64((selectedVolume ?? activeVolume).volumeSpaceSizeInBlocks).multipliedReportingOverflow(by: blockSize)
         guard !mulOverflow, !attrOverflow, !addOverflow, !endOverflow,
               !volumeBytes.overflow, end <= volumeBytes.partialValue else {
             throw ISOFilesystemFailure(.malformed, "ISO extent is outside declared volume bounds or arithmetic overflowed.")

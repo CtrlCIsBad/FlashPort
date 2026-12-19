@@ -27,7 +27,8 @@ enum ISOStructureParser {
                 findings: [],
                 warnings: ["The file is empty (0 bytes) and contains no ISO structures."],
                 inspectedHeaderBytes: bytes.count,
-                primaryVolumeDescriptor: nil
+                primaryVolumeDescriptor: nil,
+                supplementaryVolumeDescriptors: []
             )
         }
 
@@ -82,7 +83,8 @@ enum ISOStructureParser {
             findings: findings,
             warnings: warnings,
             inspectedHeaderBytes: bytes.count,
-            primaryVolumeDescriptor: hasValidatedISODescriptorSequence ? volumeScan.primaryVolumeDescriptor : nil
+            primaryVolumeDescriptor: hasValidatedISODescriptorSequence ? volumeScan.primaryVolumeDescriptor : nil,
+            supplementaryVolumeDescriptors: volumeScan.supplementaryVolumeDescriptors
         )
     }
 
@@ -92,7 +94,7 @@ enum ISOStructureParser {
         bytes: [UInt8],
         totalByteCount: UInt64,
         bootCatalogReader: ((UInt64, Int) throws -> Data?)?
-    ) -> (findings: [ISOStructureFinding], warnings: [String], primaryVolumeDescriptor: ISO9660PrimaryVolumeDescriptor?) {
+    ) -> (findings: [ISOStructureFinding], warnings: [String], primaryVolumeDescriptor: ISO9660PrimaryVolumeDescriptor?, supplementaryVolumeDescriptors: [ISO9660SupplementaryVolumeDescriptor]) {
         var findings: [ISOStructureFinding] = []
         var warnings: [String] = []
 
@@ -100,12 +102,12 @@ enum ISOStructureParser {
             if totalByteCount > UInt64(systemAreaBytes) {
                 warnings.append("Volume descriptor area at offset 32,768 is truncated.")
             }
-            return (findings, warnings, nil)
+            return (findings, warnings, nil, [])
         }
 
         guard bytes.count >= systemAreaBytes + sectorSize else {
             warnings.append("Header buffer was too short to inspect offset 32,768.")
-            return (findings, warnings, nil)
+            return (findings, warnings, nil, [])
         }
 
         var sawISO9660PVD = false
@@ -115,6 +117,7 @@ enum ISOStructureParser {
         var isoIncompleteReason: String?
         var isoDetails: [String] = []
         var primaryVolumeDescriptor: ISO9660PrimaryVolumeDescriptor?
+        var supplementaryVolumeDescriptors: [ISO9660SupplementaryVolumeDescriptor] = []
         var elToritoCatalogLBA: UInt32?
         var elToritoCount = 0
 
@@ -214,6 +217,38 @@ enum ISOStructureParser {
                     }
                 case 2:
                     isoDetails.append("Supplementary Volume Descriptor present (e.g., Joliet).")
+                    let escapeBytes = Array(bytes[(offset + 88)..<(offset + 91)])
+                    let escape = String(bytes: escapeBytes, encoding: .ascii) ?? ""
+                    if ["%/@", "%/C", "%/E"].contains(escape) {
+                        var supplementaryDetails: [String] = []
+                        var supplementaryMalformedReason: String?
+                        let metadata = validatePrimaryVolumeDescriptor(
+                            bytes: bytes,
+                            offset: offset,
+                            totalByteCount: totalByteCount,
+                            details: &supplementaryDetails,
+                            malformedReason: &supplementaryMalformedReason
+                        )
+                        supplementaryVolumeDescriptors.append(
+                            ISO9660SupplementaryVolumeDescriptor(
+                                escapeSequence: escape,
+                                status: metadata == nil ? .malformed : .success,
+                                metadata: metadata,
+                                message: supplementaryMalformedReason
+                            )
+                        )
+                    } else {
+                        supplementaryVolumeDescriptors.append(
+                            ISO9660SupplementaryVolumeDescriptor(
+                                escapeSequence: escape,
+                                status: .unsupported,
+                                metadata: nil,
+                                message: escape.hasPrefix("%/")
+                                    ? "Supplementary volume descriptor uses an unsupported escape sequence."
+                                    : "Supplementary volume descriptor has no recognized Joliet escape sequence."
+                            )
+                        )
+                    }
                 case 255:
                     sawISO9660Terminator = true
                 default:
@@ -365,7 +400,7 @@ enum ISOStructureParser {
             )
         }
 
-        return (findings, warnings, primaryVolumeDescriptor)
+        return (findings, warnings, primaryVolumeDescriptor, supplementaryVolumeDescriptors)
     }
 
     private static func validatePrimaryVolumeDescriptor(

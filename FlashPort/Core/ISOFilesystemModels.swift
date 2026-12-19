@@ -12,11 +12,18 @@ struct ISO9660PrimaryVolumeDescriptor: Equatable, Sendable {
     let rootDirectoryExtendedAttributeBlocks: UInt8
 }
 
+struct ISO9660SupplementaryVolumeDescriptor: Equatable, Sendable {
+    let escapeSequence: String
+    let status: ISOFilesystemReadStatus
+    let metadata: ISO9660PrimaryVolumeDescriptor?
+    let message: String?
+}
+
 struct ISO9660PathComponent: Equatable, Hashable, Sendable {
     let originalIdentifier: String
     let normalizedIdentifier: String
 
-    init(identifier: String) throws {
+    init(identifier: String, normalizeVersionSuffix: Bool = true) throws {
         guard !identifier.isEmpty, identifier != ".", identifier != "..",
               !identifier.unicodeScalars.contains(where: {
                   $0.value == 0 || $0.value < 0x20 || $0.value == 0x7f
@@ -25,7 +32,8 @@ struct ISO9660PathComponent: Equatable, Hashable, Sendable {
             throw ISOFilesystemFailure(.malformed, "ISO directory record contains an unsafe path component.")
         }
         originalIdentifier = identifier
-        if let semicolon = identifier.lastIndex(of: ";"), semicolon < identifier.index(before: identifier.endIndex) {
+        if normalizeVersionSuffix,
+           let semicolon = identifier.lastIndex(of: ";"), semicolon < identifier.index(before: identifier.endIndex) {
             let suffix = identifier[identifier.index(after: semicolon)...]
             normalizedIdentifier = suffix.utf8.allSatisfy { $0 >= 48 && $0 <= 57 }
                 ? String(identifier[..<semicolon]) : identifier
@@ -39,7 +47,30 @@ struct ISO9660PathComponent: Equatable, Hashable, Sendable {
     }
 }
 
-enum ISO9660EntryType: Equatable, Sendable { case directory, regularFile }
+enum ISO9660EntryType: Equatable, Sendable { case directory, regularFile, symbolicLink }
+
+enum ISO9660FilesystemViewKind: Equatable, Sendable { case primary, rockRidge, joliet }
+
+struct ISO9660FilesystemExtensionIssue: Equatable, Sendable {
+    let extensionName: String
+    let status: ISOFilesystemReadStatus
+    let message: String
+}
+
+struct ISO9660FilesystemViewSelection: Equatable, Sendable {
+    let view: ISO9660FilesystemViewKind
+    let diagnostics: [String]
+    let extensionIssues: [ISO9660FilesystemExtensionIssue]
+    let isDegraded: Bool
+
+    init(view: ISO9660FilesystemViewKind, diagnostics: [String], isDegraded: Bool,
+         extensionIssues: [ISO9660FilesystemExtensionIssue] = []) {
+        self.view = view
+        self.diagnostics = diagnostics
+        self.extensionIssues = extensionIssues
+        self.isDegraded = isDegraded
+    }
+}
 
 struct ISO9660Extent: Equatable, Sendable {
     let logicalBlockAddress: UInt32
@@ -48,11 +79,37 @@ struct ISO9660Extent: Equatable, Sendable {
     let extendedAttributeBlockCount: UInt8
 }
 
+struct ISO9660POSIXMetadata: Equatable, Sendable {
+    let mode: UInt32
+    let linkCount: UInt32
+    let userID: UInt32
+    let groupID: UInt32
+    let serialNumber: UInt32?
+}
+
 struct ISO9660FilesystemEntry: Equatable, Sendable {
     let path: [ISO9660PathComponent]
     let type: ISO9660EntryType
     let logicalSize: UInt64
     let extents: [ISO9660Extent]
+    let symbolicLinkTarget: String?
+    let posixMode: UInt32?
+    let posixMetadata: ISO9660POSIXMetadata?
+    let sourceVolume: ISO9660PrimaryVolumeDescriptor?
+
+    init(path: [ISO9660PathComponent], type: ISO9660EntryType, logicalSize: UInt64,
+         extents: [ISO9660Extent], symbolicLinkTarget: String? = nil, posixMode: UInt32? = nil,
+         posixMetadata: ISO9660POSIXMetadata? = nil,
+         sourceVolume: ISO9660PrimaryVolumeDescriptor? = nil) {
+        self.path = path
+        self.type = type
+        self.logicalSize = logicalSize
+        self.extents = extents
+        self.symbolicLinkTarget = symbolicLinkTarget
+        self.posixMode = posixMetadata?.mode ?? posixMode
+        self.posixMetadata = posixMetadata
+        self.sourceVolume = sourceVolume
+    }
 
     var pathString: String { path.map(\.normalizedIdentifier).joined(separator: "/") }
 }
@@ -65,10 +122,13 @@ struct ISOFilesystemReadResult<Value> {
     let status: ISOFilesystemReadStatus
     let value: Value?
     let message: String?
+    let selection: ISO9660FilesystemViewSelection?
 
-    static func success(_ value: Value) -> Self { .init(status: .success, value: value, message: nil) }
+    static func success(_ value: Value, selection: ISO9660FilesystemViewSelection? = nil) -> Self {
+        .init(status: .success, value: value, message: nil, selection: selection)
+    }
     static func failure(_ status: ISOFilesystemReadStatus, _ message: String) -> Self {
-        .init(status: status, value: nil, message: message)
+        .init(status: status, value: nil, message: message, selection: nil)
     }
 }
 
@@ -79,6 +139,7 @@ struct ISOFilesystemLimits: Equatable, Sendable {
     var maximumExtentCount = 4_096
     var maximumPathLength = 4_096
     var maximumReadBytes = 64 * 1024
+    var maximumSUSPContinuationDepth = 8
 
     static let `default` = ISOFilesystemLimits()
 }

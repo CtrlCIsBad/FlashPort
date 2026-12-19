@@ -36,6 +36,7 @@
 		C0000000000000000000001E /* ISOFilesystemModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0000000000000000000001E /* ISOFilesystemModels.swift */; };
 		C0000000000000000000001F /* ISO9660FilesystemReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0000000000000000000001F /* ISO9660FilesystemReader.swift */; };
 		C00000000000000000000020 /* ISO9660FilesystemReaderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000020 /* ISO9660FilesystemReaderTests.swift */; };
+		C00000000000000000000021 /* ISO9660SUSPParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000021 /* ISO9660SUSPParser.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -81,6 +82,7 @@
 		B0000000000000000000001E /* ISOFilesystemModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ISOFilesystemModels.swift; sourceTree = "<group>"; };
 		B0000000000000000000001F /* ISO9660FilesystemReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ISO9660FilesystemReader.swift; sourceTree = "<group>"; };
 		B00000000000000000000020 /* ISO9660FilesystemReaderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ISO9660FilesystemReaderTests.swift; sourceTree = "<group>"; };
+		B00000000000000000000021 /* ISO9660SUSPParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ISO9660SUSPParser.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -146,6 +148,7 @@
 				B00000000000000000000018 /* StreamingISOInspector.swift */,
 				B0000000000000000000001E /* ISOFilesystemModels.swift */,
 				B0000000000000000000001F /* ISO9660FilesystemReader.swift */,
+				B00000000000000000000021 /* ISO9660SUSPParser.swift */,
 			);
 			path = Core;
 			sourceTree = "<group>";
@@ -327,6 +330,7 @@
 				C00000000000000000000018 /* StreamingISOInspector.swift in Sources */,
 				C0000000000000000000001E /* ISOFilesystemModels.swift in Sources */,
 				C0000000000000000000001F /* ISO9660FilesystemReader.swift in Sources */,
+				C00000000000000000000021 /* ISO9660SUSPParser.swift in Sources */,
 				C00000000000000000000019 /* ISOFilePicker.swift in Sources */,
 				C0000000000000000000001A /* ISOInspectionService.swift in Sources */,
 			);

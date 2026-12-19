@@ -514,6 +514,454 @@ final class ISO9660FilesystemReaderTests: XCTestCase {
             .enumerateEntries(cancellation: InspectionCancellationToken()) { _ in }.status, .malformed)
     }
 
+    func testRockRidgeSelectionAlternateNamesAndSymbolicLinks() throws {
+        var image = makeImage()
+        let sp = Data([0x53, 0x50, 7, 1, 0xbe, 0xef, 2])
+        let er = Data([0x45, 0x52, 18, 1, 10, 0, 0, 1]) + Data("RRIP_1991A".utf8)
+        let st = Data([0x53, 0x54, 4, 1])
+        let rootSystemUse = sp + er + st
+        let pvdOffset = 32_768
+        var svd = Data(image[pvdOffset..<(pvdOffset + block)])
+        svd[0] = 2
+        svd.replaceSubrange(88..<91, with: Data("%/E".utf8))
+        put32(21, &svd, 158); put32BE(21, &svd, 162)
+        image.replaceSubrange((pvdOffset + block)..<(pvdOffset + 2 * block), with: svd)
+        let terminator = pvdOffset + 2 * block
+        image[terminator] = 255
+        image.replaceSubrange((terminator + 1)..<(terminator + 6), with: Data("CD001".utf8))
+        image[terminator + 6] = 1
+        let dot = record(id: [0], lba: 20, size: 2048, flags: 2, systemUse: rootSystemUse)
+        let parent = record(id: [1], lba: 20, size: 2048, flags: 2)
+        let nm = Data([0x4e, 0x4d, 10, 1, 1]) + Data("Long ".utf8)
+            + Data([0x4e, 0x4d, 9, 1, 0]) + Data("Name".utf8)
+        let linkName = Data([0x4e, 0x4d, 9, 1, 0]) + Data("LINK".utf8)
+        let sl = Data([0x53, 0x4c, 17, 1, 0, 0x04, 0, 1, 3]) + Data("tar".utf8)
+            + Data([0, 3]) + Data("get".utf8)
+        let px = posixModeEntry(0xa1ff)
+        let contents = dot + parent
+            + record(id: Array("LONGNA~1;1".utf8), lba: 24, size: 1, systemUse: Data([0xaa, 0xbb]) + nm)
+            + record(id: Array("LINK;1".utf8), lba: 25, size: 7, systemUse: Data([0xaa, 0xbb]) + linkName + sl + px)
+        image.replaceSubrange((20 * block)..<(20 * block + contents.count), with: contents)
+        let report = ISOStructureParser.parse(headerData: image, totalByteCount: UInt64(image.count))
+        XCTAssertEqual(report.supplementaryVolumeDescriptors.first?.status, .success)
+        let reader = SliceReader(image)
+        let fs = try ISO9660FilesystemReader(reader: reader, report: report, totalByteCount: UInt64(image.count))
+        var entries: [ISO9660FilesystemEntry] = []
+        let result = fs.enumerateEntries(cancellation: InspectionCancellationToken()) { entries.append($0) }
+        XCTAssertEqual(result.status, .success, result.message)
+        XCTAssertEqual(result.selection?.view, .rockRidge)
+        XCTAssertEqual(entries.map(\.pathString), ["Long Name", "LINK"])
+        XCTAssertEqual(entries.last?.type, .symbolicLink)
+        XCTAssertEqual(entries.last?.symbolicLinkTarget, "../target")
+        XCTAssertEqual(entries.last?.posixMetadata?.mode, 0xa1ff)
+        XCTAssertEqual(entries.last?.posixMetadata?.linkCount, 1)
+        XCTAssertEqual(fs.readFileRange(entries.last!, offset: 0, length: 1, cancellation: InspectionCancellationToken()).status, .unsupported)
+    }
+
+    func testRockRidgeMultiExtentSectionsPreserveAndValidatePXMetadata() throws {
+        let px = posixMetadataEntry(mode: 0x81a4, linkCount: 2, userID: 501, groupID: 20, serialNumber: 77)
+        let nm = Data([0x4e, 0x4d, 12, 1, 0]) + Data("ARCHIVE".utf8)
+        let image = rockRidgeMultiExtentImage(firstSystemUse: px + nm, secondSystemUse: px + nm)
+        let report = ISOStructureParser.parse(headerData: image, totalByteCount: UInt64(image.count))
+        let fs = try ISO9660FilesystemReader(reader: SliceReader(image), report: report,
+                                             totalByteCount: UInt64(image.count))
+        var entries: [ISO9660FilesystemEntry] = []
+        let result = fs.enumerateEntries(cancellation: InspectionCancellationToken()) { entries.append($0) }
+        XCTAssertEqual(result.status, .success, result.message)
+        let entry = try XCTUnwrap(entries.first)
+        XCTAssertEqual(entry.pathString, "ARCHIVE")
+        XCTAssertEqual(entry.logicalSize, 3)
+        XCTAssertEqual(entry.extents.count, 2)
+        XCTAssertEqual(entry.posixMetadata, ISO9660POSIXMetadata(
+            mode: 0x81a4, linkCount: 2, userID: 501, groupID: 20, serialNumber: 77))
+
+        let conflictingPX = posixMetadataEntry(mode: 0x81a4, linkCount: 2, userID: 502, groupID: 20, serialNumber: 77)
+        let mismatched = rockRidgeMultiExtentImage(firstSystemUse: px + nm, secondSystemUse: conflictingPX + nm)
+        let mismatchReport = ISOStructureParser.parse(headerData: mismatched, totalByteCount: UInt64(mismatched.count))
+        let mismatchFS = try ISO9660FilesystemReader(reader: SliceReader(mismatched), report: mismatchReport,
+                                                      totalByteCount: UInt64(mismatched.count))
+        XCTAssertEqual(mismatchFS.enumerateEntries(cancellation: InspectionCancellationToken()) { _ in }.status, .malformed)
+
+        let sl = Data([0x53, 0x4c, 8, 1, 0, 0, 1, 0x78])
+        let incompatibleEntries: [(String, Data, ISOFilesystemReadStatus)] = [
+            ("SL", sl, .malformed),
+            ("CL", suspLink(signature: "CL", lba: 30), .malformed),
+            ("PL", suspLink(signature: "PL", lba: 20), .malformed),
+            ("RE", Data([0x52, 0x45, 4, 1]), .malformed),
+            ("PX special type", posixMetadataEntry(mode: 0x1180, linkCount: 1, userID: 0, groupID: 0, serialNumber: 1), .unsupported),
+            ("PN device metadata", deviceNumberEntry(major: 1, minor: 2), .unsupported)
+        ]
+        for (name, systemUse, expectedStatus) in incompatibleEntries {
+            let malformed = rockRidgeMultiExtentImage(firstSystemUse: px + nm, secondSystemUse: systemUse)
+            let malformedReport = ISOStructureParser.parse(headerData: malformed, totalByteCount: UInt64(malformed.count))
+            let malformedFS = try ISO9660FilesystemReader(reader: SliceReader(malformed), report: malformedReport,
+                                                            totalByteCount: UInt64(malformed.count))
+            XCTAssertEqual(malformedFS.enumerateEntries(cancellation: InspectionCancellationToken()) { _ in }.status,
+                           expectedStatus, name)
+        }
+    }
+
+    func testRockRidgeSLJoinsUTF8FragmentsAndValidatesRootAndEmptyComponents() throws {
+        let image = makeImage()
+        let (reader, volume, token) = try details(image)
+        let splitUTF8 = Data([0x53, 0x4c, 16, 1, 0, 0x04, 0, 1, 4])
+            + Data([0x63, 0x61, 0x66, 0xc3]) + Data([0, 1, 0xa9])
+        var budget: UInt64 = 0
+        let link = try ISO9660SUSPParser.parse(systemUse: splitUTF8, skip: 0, reader: reader, volume: volume,
+            totalByteCount: UInt64(image.count), limits: .default, metadataBytes: &budget, cancellation: token)
+        XCTAssertEqual(link.symbolicLinkTarget, "../café")
+
+        let absolute = Data([0x53, 0x4c, 10, 1, 0, 0x08, 0, 0, 1, 0x78])
+        budget = 0
+        let rootLink = try ISO9660SUSPParser.parse(systemUse: absolute, skip: 0, reader: reader, volume: volume,
+            totalByteCount: UInt64(image.count), limits: .default, metadataBytes: &budget, cancellation: token)
+        XCTAssertEqual(rootLink.symbolicLinkTarget, "/x")
+
+        let rootAfterComponent = Data([0x53, 0x4c, 10, 1, 0, 0, 1, 0x78, 0x08, 0])
+        XCTAssertThrowsError(try ISO9660SUSPParser.parse(systemUse: rootAfterComponent, skip: 0, reader: reader,
+            volume: volume, totalByteCount: UInt64(image.count), limits: .default,
+            metadataBytes: &budget, cancellation: token)) { error in
+            XCTAssertEqual((error as? ISOFilesystemFailure)?.status, .malformed)
+        }
+        let emptyComponent = Data([0x53, 0x4c, 7, 1, 0, 0, 0])
+        XCTAssertThrowsError(try ISO9660SUSPParser.parse(systemUse: emptyComponent, skip: 0, reader: reader,
+            volume: volume, totalByteCount: UInt64(image.count), limits: .default,
+            metadataBytes: &budget, cancellation: token)) { error in
+            XCTAssertEqual((error as? ISOFilesystemFailure)?.status, .malformed)
+        }
+        let incompleteUTF8 = Data([0x53, 0x4c, 8, 1, 0, 1, 1, 0xc3])
+        XCTAssertThrowsError(try ISO9660SUSPParser.parse(systemUse: incompleteUTF8, skip: 0, reader: reader,
+            volume: volume, totalByteCount: UInt64(image.count), limits: .default,
+            metadataBytes: &budget, cancellation: token)) { error in
+            XCTAssertEqual((error as? ISOFilesystemFailure)?.status, .incomplete)
+        }
+    }
+
+    func testSUSPContinuationCycleIsMalformedAndUnknownFallbackIsExplicit() throws {
+        var image = makeImage()
+        let sp = Data([0x53, 0x50, 7, 1, 0xbe, 0xef, 0])
+        let er = Data([0x45, 0x52, 18, 1, 10, 0, 0, 1]) + Data("RRIP_1991A".utf8)
+        let root = record(id: [0], lba: 20, size: 2048, flags: 2, systemUse: sp + er)
+            + record(id: [1], lba: 20, size: 2048, flags: 2)
+        let ce = suspCE(block: 25, offset: 0, length: 28)
+        let child = record(id: Array("FILE;1".utf8), lba: 24, size: 1, systemUse: ce)
+        image.replaceSubrange((20 * block)..<(20 * block + root.count + child.count), with: root + child)
+        image.replaceSubrange((25 * block)..<(25 * block + ce.count), with: ce)
+        let report = ISOStructureParser.parse(headerData: image, totalByteCount: UInt64(image.count))
+        let fs = try ISO9660FilesystemReader(reader: SliceReader(image), report: report, totalByteCount: UInt64(image.count))
+        XCTAssertEqual(fs.enumerateEntries(cancellation: InspectionCancellationToken()) { _ in }.status, .malformed)
+
+        let noExtension = makeImage()
+        let (ordinary, token) = try filesystem(SliceReader(noExtension), noExtension)
+        let fallback = ordinary.enumerateEntries(cancellation: token) { _ in }
+        XCTAssertEqual(fallback.status, .success)
+        XCTAssertEqual(fallback.selection?.view, .primary)
+        XCTAssertFalse(fallback.selection?.isDegraded ?? true)
+
+        var unsupportedSUSP = makeImage()
+        let sp = Data([0x53, 0x50, 7, 1, 0xbe, 0xef, 0])
+        let er = Data([0x45, 0x52, 13, 1, 5, 0, 0, 1]) + Data("OTHER".utf8)
+        let records = record(id: [0], lba: 20, size: 2048, flags: 2, systemUse: sp + er)
+            + record(id: [1], lba: 20, size: 2048, flags: 2)
+        unsupportedSUSP.replaceSubrange((20 * block)..<(20 * block + records.count), with: records)
+        let unsupportedReport = ISOStructureParser.parse(headerData: unsupportedSUSP,
+                                                         totalByteCount: UInt64(unsupportedSUSP.count))
+        let unsupportedFS = try ISO9660FilesystemReader(reader: SliceReader(unsupportedSUSP), report: unsupportedReport,
+            totalByteCount: UInt64(unsupportedSUSP.count))
+        let unsupportedSelection = unsupportedFS.enumerateEntries(cancellation: InspectionCancellationToken()) { _ in }
+        XCTAssertEqual(unsupportedSelection.status, .success)
+        XCTAssertEqual(unsupportedSelection.selection?.view, .primary)
+        XCTAssertTrue(unsupportedSelection.selection?.isDegraded ?? false)
+        XCTAssertEqual(unsupportedSelection.selection?.extensionIssues.first?.status, .unsupported)
+    }
+
+    func testJolietViewUsesSeparateUnicodeDirectoryTreeAndMalformedSVDFallsBackExplicitly() throws {
+        var image = makeImage()
+        let pvd = 32_768
+        var svd = Data(image[pvd..<(pvd + block)])
+        svd[0] = 2
+        svd.replaceSubrange(88..<91, with: Array("%/E".utf8))
+        put32(21, &svd, 158); put32BE(21, &svd, 162)
+        image.replaceSubrange((pvd + block)..<(pvd + 2 * block), with: svd)
+        let term = pvd + 2 * block
+        image[term] = 255; image.replaceSubrange((term + 1)..<(term + 6), with: Data("CD001".utf8)); image[term + 6] = 1
+        let primary = record(id: [0], lba: 20, size: 2048, flags: 2)
+            + record(id: [1], lba: 20, size: 2048, flags: 2)
+            + record(id: Array("PRIMARY.TXT;1".utf8), lba: 24, size: 1)
+        let joliet = record(id: [0], lba: 21, size: 2048, flags: 2)
+            + record(id: [1], lba: 21, size: 2048, flags: 2)
+            + record(id: [0x03, 0xa9, 0, 0x2e, 0, 0x54, 0, 0x58, 0, 0x54, 0, 0x3b, 0, 0x31], lba: 26, size: 1)
+        image.replaceSubrange((20 * block)..<(20 * block + primary.count), with: primary)
+        image.replaceSubrange((21 * block)..<(21 * block + joliet.count), with: joliet)
+        let report = ISOStructureParser.parse(headerData: image, totalByteCount: UInt64(image.count))
+        XCTAssertEqual(report.supplementaryVolumeDescriptors.first?.status, .success)
+        let fs = try ISO9660FilesystemReader(reader: SliceReader(image), report: report, totalByteCount: UInt64(image.count))
+        var entries: [ISO9660FilesystemEntry] = []
+        let selected = fs.enumerateEntries(cancellation: InspectionCancellationToken()) { entries.append($0) }
+        XCTAssertEqual(selected.status, .success, selected.message)
+        XCTAssertEqual(selected.selection?.view, .joliet)
+        XCTAssertEqual(entries.map(\.pathString), ["Ω.TXT"])
+
+        var malformed = image
+        put32(99, &malformed, pvd + block + 80) // mismatch the copied big-endian volume size
+        let malformedReport = ISOStructureParser.parse(headerData: malformed, totalByteCount: UInt64(malformed.count))
+        XCTAssertNotEqual(malformedReport.supplementaryVolumeDescriptors.first?.status, .success)
+        let fallbackFS = try ISO9660FilesystemReader(reader: SliceReader(malformed), report: malformedReport, totalByteCount: UInt64(malformed.count))
+        let fallback = fallbackFS.enumerateEntries(cancellation: InspectionCancellationToken()) { _ in }
+        XCTAssertEqual(fallback.selection?.view, .primary)
+        XCTAssertTrue(fallback.selection?.isDegraded ?? false)
+        XCTAssertEqual(fallback.selection?.extensionIssues.first?.status, .malformed)
+    }
+
+    func testSUSPContinuationReadLimitsCancellationAndMalformedEntries() throws {
+        let image = makeImage()
+        let (reader, volume, token) = try details(image)
+        let continuedName = Data([0x4e, 0x4d, 6, 1, 0]) + Data("x".utf8)
+        let ce = suspCE(block: 25, offset: 0, length: UInt32(continuedName.count))
+        var mutableImage = image
+        mutableImage.replaceSubrange((25 * block)..<(25 * block + continuedName.count), with: continuedName)
+        let continuationReader = SliceReader(mutableImage)
+        var budget: UInt64 = 0
+        let attributes = try ISO9660SUSPParser.parse(systemUse: ce, skip: 0, reader: continuationReader,
+            volume: volume, totalByteCount: UInt64(mutableImage.count), limits: .default,
+            metadataBytes: &budget, cancellation: token)
+        XCTAssertEqual(attributes.alternateName, "x")
+        XCTAssertEqual(budget, UInt64(continuedName.count))
+
+        let lastNamePart = Data([0x4e, 0x4d, 7, 1, 0]) + Data("ng".utf8)
+        mutableImage.replaceSubrange((25 * block)..<(25 * block + lastNamePart.count), with: lastNamePart)
+        let nameAndContinuation = Data([0x4e, 0x4d, 7, 1, 1]) + Data("Lo".utf8)
+            + suspCE(block: 25, offset: 0, length: UInt32(lastNamePart.count))
+        budget = 0
+        let joinedName = try ISO9660SUSPParser.parse(systemUse: nameAndContinuation, skip: 0,
+            reader: SliceReader(mutableImage), volume: volume, totalByteCount: UInt64(mutableImage.count),
+            limits: .default, metadataBytes: &budget, cancellation: token)
+        XCTAssertEqual(joinedName.alternateName, "Long")
+
+        let truncatedBytes = Data(mutableImage.prefix(25 * block + continuedName.count - 1))
+        let truncatedReader = SliceReader(truncatedBytes)
+        budget = 0
+        XCTAssertThrowsError(try ISO9660SUSPParser.parse(systemUse: ce, skip: 0, reader: truncatedReader,
+            volume: volume, totalByteCount: UInt64(truncatedBytes.count), limits: .default,
+            metadataBytes: &budget, cancellation: token)) { error in
+            XCTAssertEqual((error as? ISOFilesystemFailure)?.status, .incomplete)
+        }
+
+        var shallow = ISOFilesystemLimits.default
+        shallow.maximumSUSPContinuationDepth = 0
+        budget = 0
+        XCTAssertThrowsError(try ISO9660SUSPParser.parse(systemUse: ce, skip: 0, reader: continuationReader,
+            volume: volume, totalByteCount: UInt64(mutableImage.count), limits: shallow,
+            metadataBytes: &budget, cancellation: token)) { error in
+            XCTAssertEqual((error as? ISOFilesystemFailure)?.status, .unsupported)
+        }
+        var tinyBudget = ISOFilesystemLimits.default
+        tinyBudget.maximumMetadataBytes = UInt64(continuedName.count - 1)
+        budget = 0
+        XCTAssertThrowsError(try ISO9660SUSPParser.parse(systemUse: ce, skip: 0, reader: continuationReader,
+            volume: volume, totalByteCount: UInt64(mutableImage.count), limits: tinyBudget,
+            metadataBytes: &budget, cancellation: token)) { error in
+            XCTAssertEqual((error as? ISOFilesystemFailure)?.status, .unsupported)
+        }
+        let cancelled = InspectionCancellationToken(); cancelled.cancel()
+        XCTAssertThrowsError(try ISO9660SUSPParser.parse(systemUse: ce, skip: 0, reader: continuationReader,
+            volume: volume, totalByteCount: UInt64(mutableImage.count), limits: .default,
+            metadataBytes: &budget, cancellation: cancelled)) { error in
+            XCTAssertEqual((error as? ISOFilesystemFailure)?.status, .cancelled)
+        }
+        let badVersion = Data([0x53, 0x54, 4, 2])
+        XCTAssertThrowsError(try ISO9660SUSPParser.parse(systemUse: badVersion, skip: 0, reader: reader,
+            volume: volume, totalByteCount: UInt64(image.count), limits: .default,
+            metadataBytes: &budget, cancellation: token))
+        let badCE = suspCE(block: 25, offset: 0, length: 1).enumerated().map { index, byte in index == 11 ? byte ^ 0xff : byte }
+        XCTAssertThrowsError(try ISO9660SUSPParser.parse(systemUse: Data(badCE), skip: 0, reader: reader,
+            volume: volume, totalByteCount: UInt64(image.count), limits: .default,
+            metadataBytes: &budget, cancellation: token))
+    }
+
+    func testSUSPRootIndicatorAfterCDROMXAPrefixSetsRootAndChildSkips() throws {
+        let image = makeImage()
+        let (reader, volume, token) = try details(image)
+        let xa = Data([0x58, 0x41]) + Data(repeating: 0, count: 12)
+        let sp = Data([0x53, 0x50, 7, 1, 0xbe, 0xef, 14])
+        let er = Data([0x45, 0x52, 18, 1, 10, 0, 0, 1]) + Data("RRIP_1991A".utf8)
+        var metadata: UInt64 = 0
+        let context = try ISO9660SUSPParser.detectRockRidge(systemUse: Array(xa + sp + er), reader: reader,
+            volume: volume, totalByteCount: UInt64(image.count), limits: .default,
+            metadataBytes: &metadata, cancellation: token)
+        XCTAssertTrue(context.isRockRidge)
+        XCTAssertEqual(context.skip, 14)
+        XCTAssertEqual(context.rootSystemUseSkip, 21)
+    }
+
+    func testRockRidgeRelocationAndUnsupportedSpecialFileAreExplicit() throws {
+        var image = makeImage()
+        let sp = Data([0x53, 0x50, 7, 1, 0xbe, 0xef, 0])
+        let er = Data([0x45, 0x52, 18, 1, 10, 0, 0, 1]) + Data("RRIP_1991A".utf8)
+        let rootDot = record(id: [0], lba: 20, size: 2048, flags: 2, systemUse: sp + er)
+        let rootParent = record(id: [1], lba: 20, size: 2048, flags: 2)
+        let cl = suspLink(signature: "CL", lba: 30)
+        let re = Data([0x52, 0x45, 4, 1])
+        let rootChildren = record(id: Array("MOVED".utf8), lba: 30, size: 0, flags: 2, systemUse: cl)
+            + record(id: Array("HIDDEN".utf8), lba: 30, size: 2048, flags: 2, systemUse: re)
+        image.replaceSubrange((20 * block)..<(20 * block + rootDot.count + rootParent.count + rootChildren.count),
+                              with: rootDot + rootParent + rootChildren)
+        let moved = record(id: [0], lba: 30, size: 2048, flags: 2)
+            + record(id: [1], lba: 30, size: 2048, flags: 2, systemUse: suspLink(signature: "PL", lba: 20))
+            + record(id: Array("DATA;1".utf8), lba: 32, size: 1)
+        image.replaceSubrange((30 * block)..<(30 * block + moved.count), with: moved)
+        let report = ISOStructureParser.parse(headerData: image, totalByteCount: UInt64(image.count))
+        let fs = try ISO9660FilesystemReader(reader: SliceReader(image), report: report, totalByteCount: UInt64(image.count))
+        var entries: [ISO9660FilesystemEntry] = []
+        let result = fs.enumerateEntries(cancellation: InspectionCancellationToken()) { entries.append($0) }
+        XCTAssertEqual(result.status, .success, result.message)
+        XCTAssertEqual(result.selection?.view, .rockRidge)
+        XCTAssertEqual(entries.map(\.pathString), ["MOVED", "MOVED/DATA"])
+
+        var unsupportedImage = makeImage()
+        let plainRoot = record(id: [0], lba: 20, size: 2048, flags: 2, systemUse: sp + er)
+            + record(id: [1], lba: 20, size: 2048, flags: 2)
+            + record(id: Array("FIFO".utf8), lba: 24, size: 0, systemUse: posixModeEntry(0x1000 | 0x180))
+        unsupportedImage.replaceSubrange((20 * block)..<(20 * block + plainRoot.count), with: plainRoot)
+        let unsupportedReport = ISOStructureParser.parse(headerData: unsupportedImage, totalByteCount: UInt64(unsupportedImage.count))
+        let unsupportedFS = try ISO9660FilesystemReader(reader: SliceReader(unsupportedImage), report: unsupportedReport,
+                                                         totalByteCount: UInt64(unsupportedImage.count))
+        XCTAssertEqual(unsupportedFS.enumerateEntries(cancellation: InspectionCancellationToken()) { _ in }.status, .unsupported)
+    }
+
+    func testRockRidgeRelocationRejectsOrphanedConflictingAndIncorrectLinks() throws {
+        let cases: [(String, UInt32?, UInt32?, UInt32, Bool)] = [
+            ("orphan RE", nil, 30, 20, false),
+            ("missing RE", 30, nil, 20, false),
+            ("CL and RE target mismatch", 30, 31, 20, false),
+            ("PL does not identify logical CL parent", 30, 30, 21, false),
+            ("CL and RE conflict on one record", 30, 30, 20, true)
+        ]
+        for (name, childTarget, relocatedTarget, parentTarget, sameRecord) in cases {
+            let image = rockRidgeRelocationImage(clTarget: childTarget, reTarget: relocatedTarget,
+                                                 parentTarget: parentTarget, combineCLAndRE: sameRecord)
+            let report = ISOStructureParser.parse(headerData: image, totalByteCount: UInt64(image.count))
+            let fs = try ISO9660FilesystemReader(reader: SliceReader(image), report: report,
+                                                 totalByteCount: UInt64(image.count))
+            XCTAssertEqual(fs.enumerateEntries(cancellation: InspectionCancellationToken()) { _ in }.status,
+                           .malformed, name)
+        }
+    }
+
+    func testRockRidgeUnsafeAlternateNameAndJolietNormalizedCollisionAreRejected() throws {
+        var image = makeImage()
+        let sp = Data([0x53, 0x50, 7, 1, 0xbe, 0xef, 0])
+        let er = Data([0x45, 0x52, 18, 1, 10, 0, 0, 1]) + Data("RRIP_1991A".utf8)
+        let unsafeNM = Data([0x4e, 0x4d, 12, 1, 0]) + Data("../evil".utf8)
+        let root = record(id: [0], lba: 20, size: 2048, flags: 2, systemUse: sp + er)
+            + record(id: [1], lba: 20, size: 2048, flags: 2)
+            + record(id: Array("SAFE;1".utf8), lba: 24, size: 1, systemUse: unsafeNM)
+        image.replaceSubrange((20 * block)..<(20 * block + root.count), with: root)
+        let report = ISOStructureParser.parse(headerData: image, totalByteCount: UInt64(image.count))
+        let fs = try ISO9660FilesystemReader(reader: SliceReader(image), report: report, totalByteCount: UInt64(image.count))
+        XCTAssertEqual(fs.enumerateEntries(cancellation: InspectionCancellationToken()) { _ in }.status, .malformed)
+
+        var collision = makeImage()
+        let pvd = 32_768
+        var svd = Data(collision[pvd..<(pvd + block)])
+        svd[0] = 2; svd.replaceSubrange(88..<91, with: Data("%/E".utf8))
+        put32(21, &svd, 158); put32BE(21, &svd, 162)
+        collision.replaceSubrange((pvd + block)..<(pvd + 2 * block), with: svd)
+        let term = pvd + 2 * block
+        collision[term] = 255; collision.replaceSubrange((term + 1)..<(term + 6), with: Data("CD001".utf8)); collision[term + 6] = 1
+        let directory = record(id: [0], lba: 21, size: 2048, flags: 2) + record(id: [1], lba: 21, size: 2048, flags: 2)
+            + record(id: Array("FILE;1".utf8).flatMap { [0, $0] }, lba: 27, size: 1)
+            + record(id: Array("file;2".utf8).flatMap { [0, $0] }, lba: 28, size: 1)
+        collision.replaceSubrange((21 * block)..<(21 * block + directory.count), with: directory)
+        let collisionReport = ISOStructureParser.parse(headerData: collision, totalByteCount: UInt64(collision.count))
+        let collisionFS = try ISO9660FilesystemReader(reader: SliceReader(collision), report: collisionReport,
+                                                       totalByteCount: UInt64(collision.count))
+        XCTAssertEqual(collisionFS.enumerateEntries(cancellation: InspectionCancellationToken()) { _ in }.status, .malformed)
+
+        var malformedEncoding = collision
+        malformedEncoding[21 * block + 68 + 32] = 3
+        malformedEncoding[21 * block + 68 + 33] = 0
+        malformedEncoding[21 * block + 68 + 34] = 0x41
+        malformedEncoding[21 * block + 68 + 35] = 0
+        let malformedEncodingReport = ISOStructureParser.parse(headerData: malformedEncoding,
+                                                                totalByteCount: UInt64(malformedEncoding.count))
+        let malformedEncodingFS = try ISO9660FilesystemReader(reader: SliceReader(malformedEncoding),
+            report: malformedEncodingReport, totalByteCount: UInt64(malformedEncoding.count))
+        XCTAssertEqual(malformedEncodingFS.enumerateEntries(cancellation: InspectionCancellationToken()) { _ in }.status, .malformed)
+    }
+
+    private func suspLink(signature: String, lba: UInt32) -> Data {
+        let signatureBytes = Array(signature.utf8)
+        var value = Data([signatureBytes[0], signatureBytes[1], 12, 1])
+        appendBoth32(lba, to: &value)
+        return value
+    }
+    private func posixModeEntry(_ mode: UInt32) -> Data {
+        posixMetadataEntry(mode: mode, linkCount: 1, userID: 0, groupID: 0, serialNumber: 1)
+    }
+    private func posixMetadataEntry(mode: UInt32, linkCount: UInt32, userID: UInt32,
+                                    groupID: UInt32, serialNumber: UInt32) -> Data {
+        var value = Data([0x50, 0x58, 44, 1])
+        for field in [mode, linkCount, userID, groupID, serialNumber] { appendBoth32(field, to: &value) }
+        return value
+    }
+    private func deviceNumberEntry(major: UInt32, minor: UInt32) -> Data {
+        var value = Data([0x50, 0x4e, 20, 1])
+        appendBoth32(major, to: &value); appendBoth32(minor, to: &value)
+        return value
+    }
+    private func rockRidgeMultiExtentImage(firstSystemUse: Data, secondSystemUse: Data) -> Data {
+        var image = makeImage()
+        let sp = Data([0x53, 0x50, 7, 1, 0xbe, 0xef, 0])
+        let er = Data([0x45, 0x52, 18, 1, 10, 0, 0, 1]) + Data("RRIP_1991A".utf8)
+        let root = record(id: [0], lba: 20, size: 2048, flags: 2, systemUse: sp + er)
+            + record(id: [1], lba: 20, size: 2048, flags: 2)
+            + record(id: Array("FILE;1".utf8), lba: 24, size: 1, flags: 0x80, systemUse: firstSystemUse)
+            + record(id: Array("FILE;1".utf8), lba: 25, size: 2, systemUse: secondSystemUse)
+        image.replaceSubrange((20 * block)..<(20 * block + root.count), with: root)
+        return image
+    }
+    private func rockRidgeRelocationImage(clTarget: UInt32?, reTarget: UInt32?, parentTarget: UInt32,
+                                          combineCLAndRE: Bool = false) -> Data {
+        var image = makeImage()
+        let sp = Data([0x53, 0x50, 7, 1, 0xbe, 0xef, 0])
+        let er = Data([0x45, 0x52, 18, 1, 10, 0, 0, 1]) + Data("RRIP_1991A".utf8)
+        let dot = record(id: [0], lba: 20, size: 2048, flags: 2, systemUse: sp + er)
+        let parent = record(id: [1], lba: 20, size: 2048, flags: 2)
+        var children = Data()
+        if combineCLAndRE {
+            children.append(record(id: Array("BOTH".utf8), lba: 30, size: 2048, flags: 2,
+                                   systemUse: suspLink(signature: "CL", lba: 30) + Data([0x52, 0x45, 4, 1])))
+        } else {
+            if let clTarget {
+                children.append(record(id: Array("MOVED".utf8), lba: 30, size: 0, flags: 2,
+                                       systemUse: suspLink(signature: "CL", lba: clTarget)))
+            }
+            if let reTarget {
+                children.append(record(id: Array("HIDDEN".utf8), lba: reTarget, size: 2048, flags: 2,
+                                       systemUse: Data([0x52, 0x45, 4, 1])))
+            }
+        }
+        let root = dot + parent + children
+        image.replaceSubrange((20 * block)..<(20 * block + root.count), with: root)
+        let moved = record(id: [0], lba: 30, size: 2048, flags: 2)
+            + record(id: [1], lba: 30, size: 2048, flags: 2,
+                     systemUse: suspLink(signature: "PL", lba: parentTarget))
+        image.replaceSubrange((30 * block)..<(30 * block + moved.count), with: moved)
+        return image
+    }
+
+    private func suspCE(block: UInt32, offset: UInt32, length: UInt32) -> Data {
+        var entry = Data([0x43, 0x45, 28, 1])
+        appendBoth32(block, to: &entry); appendBoth32(offset, to: &entry); appendBoth32(length, to: &entry)
+        return entry
+    }
+    private func appendBoth32(_ value: UInt32, to data: inout Data) {
+        var little = Data(count: 4); put32(value, &little, 0)
+        var big = Data(count: 4); put32BE(value, &big, 0)
+        data.append(little); data.append(big)
+    }
+
     private func filesystem(_ reader: SliceReader, _ image: Data) throws -> (ISO9660FilesystemReader, InspectionCancellationToken) {
         let (_, volume, token) = try details(image, reader: reader)
         return (ISO9660FilesystemReader(reader: reader, volume: volume, totalByteCount: UInt64(image.count)), token)
@@ -547,13 +995,17 @@ final class ISO9660FilesystemReaderTests: XCTestCase {
         return image
     }
 
-    private func record(id: [UInt8], lba: UInt32, size: UInt32, flags: UInt8 = 0, attributes: UInt8 = 0, sequence: UInt16 = 1) -> Data {
-        let length = 33 + id.count + (id.count % 2 == 0 ? 1 : 0)
+    private func record(id: [UInt8], lba: UInt32, size: UInt32, flags: UInt8 = 0, attributes: UInt8 = 0,
+                        sequence: UInt16 = 1, systemUse: Data = Data()) -> Data {
+        let baseLength = 33 + id.count + (id.count % 2 == 0 ? 1 : 0)
+        let rawLength = baseLength + systemUse.count
+        let length = rawLength + (rawLength % 2)
         var d = Data(count: length)
         d[0] = UInt8(length); d[1] = attributes
         put32(lba, &d, 2); put32BE(lba, &d, 6); put32(size, &d, 10); put32BE(size, &d, 14)
         d[25] = flags; put16(sequence, &d, 28); put16BE(sequence, &d, 30); d[32] = UInt8(id.count)
         d.replaceSubrange(33..<(33 + id.count), with: Data(id))
+        if !systemUse.isEmpty { d.replaceSubrange(baseLength..<(baseLength + systemUse.count), with: systemUse) }
         return d
     }
     private func put16(_ n: UInt16, _ d: inout Data, _ i: Int) { d[i] = UInt8(n & 255); d[i + 1] = UInt8(n >> 8) }
