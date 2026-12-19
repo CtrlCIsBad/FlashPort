@@ -26,7 +26,8 @@ enum ISOStructureParser {
                 overallStatus: .malformedOrTruncated,
                 findings: [],
                 warnings: ["The file is empty (0 bytes) and contains no ISO structures."],
-                inspectedHeaderBytes: bytes.count
+                inspectedHeaderBytes: bytes.count,
+                primaryVolumeDescriptor: nil
             )
         }
 
@@ -72,11 +73,16 @@ enum ISOStructureParser {
             }
         }
 
+        let hasValidatedISODescriptorSequence = findings.contains {
+            $0.kind == .iso9660 && $0.status == .recognized
+        }
+
         return ISOStructuralReport(
             overallStatus: overallStatus,
             findings: findings,
             warnings: warnings,
-            inspectedHeaderBytes: bytes.count
+            inspectedHeaderBytes: bytes.count,
+            primaryVolumeDescriptor: hasValidatedISODescriptorSequence ? volumeScan.primaryVolumeDescriptor : nil
         )
     }
 
@@ -86,7 +92,7 @@ enum ISOStructureParser {
         bytes: [UInt8],
         totalByteCount: UInt64,
         bootCatalogReader: ((UInt64, Int) throws -> Data?)?
-    ) -> (findings: [ISOStructureFinding], warnings: [String]) {
+    ) -> (findings: [ISOStructureFinding], warnings: [String], primaryVolumeDescriptor: ISO9660PrimaryVolumeDescriptor?) {
         var findings: [ISOStructureFinding] = []
         var warnings: [String] = []
 
@@ -94,12 +100,12 @@ enum ISOStructureParser {
             if totalByteCount > UInt64(systemAreaBytes) {
                 warnings.append("Volume descriptor area at offset 32,768 is truncated.")
             }
-            return (findings, warnings)
+            return (findings, warnings, nil)
         }
 
         guard bytes.count >= systemAreaBytes + sectorSize else {
             warnings.append("Header buffer was too short to inspect offset 32,768.")
-            return (findings, warnings)
+            return (findings, warnings, nil)
         }
 
         var sawISO9660PVD = false
@@ -108,6 +114,7 @@ enum ISOStructureParser {
         var isoMalformedReason: String?
         var isoIncompleteReason: String?
         var isoDetails: [String] = []
+        var primaryVolumeDescriptor: ISO9660PrimaryVolumeDescriptor?
         var elToritoCatalogLBA: UInt32?
         var elToritoCount = 0
 
@@ -197,7 +204,7 @@ enum ISOStructureParser {
                 case 1:
                     if !sawISO9660PVD {
                         sawISO9660PVD = true
-                        validatePrimaryVolumeDescriptor(
+                        primaryVolumeDescriptor = validatePrimaryVolumeDescriptor(
                             bytes: bytes,
                             offset: offset,
                             totalByteCount: totalByteCount,
@@ -358,7 +365,7 @@ enum ISOStructureParser {
             )
         }
 
-        return (findings, warnings)
+        return (findings, warnings, primaryVolumeDescriptor)
     }
 
     private static func validatePrimaryVolumeDescriptor(
@@ -367,7 +374,7 @@ enum ISOStructureParser {
         totalByteCount: UInt64,
         details: inout [String],
         malformedReason: inout String?
-    ) {
+    ) -> ISO9660PrimaryVolumeDescriptor? {
         let volumeID = trimmedASCII(bytes: bytes, start: offset + 40, length: 32)
         let systemID = trimmedASCII(bytes: bytes, start: offset + 8, length: 32)
 
@@ -375,7 +382,7 @@ enum ISOStructureParser {
             details.append("Volume Identifier: \(volumeID)")
         } else {
             malformedReason = "Primary Volume Descriptor is missing its required Volume Identifier."
-            return
+            return nil
         }
         if !systemID.isEmpty {
             details.append("System Identifier: \(systemID)")
@@ -392,43 +399,43 @@ enum ISOStructureParser {
               let pathTableLSB = readUInt32LE(bytes: bytes, offset: offset + 132),
               let pathTableMSB = readUInt32BE(bytes: bytes, offset: offset + 136) else {
             malformedReason = "Primary Volume Descriptor at offset \(offset) is truncated."
-            return
+            return nil
         }
 
         if blockLSB != blockMSB || blockLSB != UInt16(sectorSize) {
             malformedReason = "Primary Volume Descriptor has invalid logical block size (\(blockLSB)/\(blockMSB))."
-            return
+            return nil
         }
         details.append("Logical Block Size: \(blockLSB) bytes")
 
         if spaceLSB != spaceMSB || spaceLSB == 0 {
             malformedReason = "Primary Volume Descriptor has invalid volume space size (\(spaceLSB)/\(spaceMSB))."
-            return
+            return nil
         }
 
         if volSetLSB != volSetMSB || volSetLSB == 0 {
             malformedReason = "Primary Volume Descriptor has invalid volume set size (\(volSetLSB)/\(volSetMSB))."
-            return
+            return nil
         }
 
         if volSeqLSB != volSeqMSB || volSeqLSB == 0 || volSeqLSB > volSetLSB {
             malformedReason = "Primary Volume Descriptor has invalid volume sequence number (\(volSeqLSB)/\(volSeqMSB))."
-            return
+            return nil
         }
 
         if pathTableLSB != pathTableMSB {
             malformedReason = "Primary Volume Descriptor has mismatched both-endian path table size (\(pathTableLSB) vs \(pathTableMSB))."
-            return
+            return nil
         }
         if pathTableLSB == 0 {
             malformedReason = "Primary Volume Descriptor has a zero Path Table Size."
-            return
+            return nil
         }
 
         let rootRecordLength = bytes[offset + 156]
         if rootRecordLength < 34 {
             malformedReason = "Primary Volume Descriptor has invalid root directory record length (\(rootRecordLength))."
-            return
+            return nil
         }
 
         guard let rootExtentLE = readUInt32LE(bytes: bytes, offset: offset + 158),
@@ -438,7 +445,7 @@ enum ISOStructureParser {
               let rootVolumeSequenceLE = readUInt16LE(bytes: bytes, offset: offset + 184),
               let rootVolumeSequenceBE = readUInt16BE(bytes: bytes, offset: offset + 186) else {
             malformedReason = "Primary Volume Descriptor root directory record is truncated."
-            return
+            return nil
         }
 
         let rootFlags = bytes[offset + 181]
@@ -450,33 +457,50 @@ enum ISOStructureParser {
             || rootIdentifierLength != 1 || rootIdentifier != 0
             || (rootFlags & 0x02) == 0 {
             malformedReason = "Primary Volume Descriptor root directory record has inconsistent both-endian fields or invalid directory identifier/flags."
-            return
+            return nil
         }
 
         let fileStructureVersion = bytes[offset + 881]
         if fileStructureVersion != 1 {
             malformedReason = "Primary Volume Descriptor has unsupported file structure version (\(fileStructureVersion))."
-            return
+            return nil
         }
 
         let (logicalSize, overflow) = UInt64(spaceLSB).multipliedReportingOverflow(by: UInt64(blockLSB))
         if overflow {
             malformedReason = "Primary Volume Descriptor volume space overflows 64-bit byte count."
-            return
+            return nil
         }
 
-        let (rootEndBlock, rootOverflow) = UInt64(rootExtentLE).addingReportingOverflow(
-            (UInt64(rootLengthLE) + UInt64(blockLSB) - 1) / UInt64(blockLSB)
-        )
-        if rootOverflow || rootLengthLE == 0 || rootEndBlock > UInt64(spaceLSB) {
+        let attributeBlocks = UInt64(bytes[offset + 157])
+        let (rootDataStartBlock, attributeOverflow) = UInt64(rootExtentLE).addingReportingOverflow(attributeBlocks)
+        let roundedLength = UInt64(rootLengthLE).addingReportingOverflow(UInt64(blockLSB) - 1)
+        if roundedLength.overflow {
+            malformedReason = "Primary Volume Descriptor root directory length overflows 64-bit block rounding."
+            return nil
+        }
+        let rootDataBlockCount = roundedLength.partialValue / UInt64(blockLSB)
+        let (rootEndBlock, rootOverflow) = rootDataStartBlock.addingReportingOverflow(rootDataBlockCount)
+        if attributeOverflow || rootOverflow || rootLengthLE == 0 || rootEndBlock > UInt64(spaceLSB) {
             malformedReason = "Primary Volume Descriptor root directory extent exceeds the declared volume space."
-            return
+            return nil
         }
 
         details.append("PVD Volume Space: \(spaceLSB) blocks (\(logicalSize) bytes)")
         if logicalSize > totalByteCount {
             malformedReason = "ISO 9660 PVD volume space (\(logicalSize) bytes) exceeds file size (\(totalByteCount) bytes)."
+            return nil
         }
+        return ISO9660PrimaryVolumeDescriptor(
+            volumeIdentifier: volumeID,
+            volumeSpaceSizeInBlocks: spaceLSB,
+            volumeSetSize: volSetLSB,
+            volumeSequenceNumber: volSeqLSB,
+            logicalBlockSize: blockLSB,
+            rootDirectoryExtentLBA: rootExtentLE,
+            rootDirectoryDataLength: rootLengthLE,
+            rootDirectoryExtendedAttributeBlocks: bytes[offset + 157]
+        )
     }
 
     private static func inspectElTorito(

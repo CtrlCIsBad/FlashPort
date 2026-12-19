@@ -111,6 +111,7 @@ struct ISOStructuralReport: Equatable, Sendable {
     let findings: [ISOStructureFinding]
     let warnings: [String]
     let inspectedHeaderBytes: Int
+    let primaryVolumeDescriptor: ISO9660PrimaryVolumeDescriptor?
 }
 
 enum ISOCloudClassification: Equatable, Sendable {
