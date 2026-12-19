@@ -548,7 +548,7 @@ final class ISO9660FilesystemReaderTests: XCTestCase {
         let fs = try ISO9660FilesystemReader(reader: reader, report: report, totalByteCount: UInt64(image.count))
         var entries: [ISO9660FilesystemEntry] = []
         let result = fs.enumerateEntries(cancellation: InspectionCancellationToken()) { entries.append($0) }
-        XCTAssertEqual(result.status, .success, result.message)
+        XCTAssertEqual(result.status, .success, result.message ?? "")
         XCTAssertEqual(result.selection?.view, .rockRidge)
         XCTAssertEqual(entries.map(\.pathString), ["Long Name", "LINK"])
         XCTAssertEqual(entries.last?.type, .symbolicLink)
@@ -567,7 +567,7 @@ final class ISO9660FilesystemReaderTests: XCTestCase {
                                              totalByteCount: UInt64(image.count))
         var entries: [ISO9660FilesystemEntry] = []
         let result = fs.enumerateEntries(cancellation: InspectionCancellationToken()) { entries.append($0) }
-        XCTAssertEqual(result.status, .success, result.message)
+        XCTAssertEqual(result.status, .success, result.message ?? "")
         let entry = try XCTUnwrap(entries.first)
         XCTAssertEqual(entry.pathString, "ARCHIVE")
         XCTAssertEqual(entry.logicalSize, 3)
@@ -607,30 +607,30 @@ final class ISO9660FilesystemReaderTests: XCTestCase {
         let splitUTF8 = Data([0x53, 0x4c, 16, 1, 0, 0x04, 0, 1, 4])
             + Data([0x63, 0x61, 0x66, 0xc3]) + Data([0, 1, 0xa9])
         var budget: UInt64 = 0
-        let link = try ISO9660SUSPParser.parse(systemUse: splitUTF8, skip: 0, reader: reader, volume: volume,
+        let link = try ISO9660SUSPParser.parse(systemUse: Array(splitUTF8), skip: 0, reader: reader, volume: volume,
             totalByteCount: UInt64(image.count), limits: .default, metadataBytes: &budget, cancellation: token)
         XCTAssertEqual(link.symbolicLinkTarget, "../café")
 
         let absolute = Data([0x53, 0x4c, 10, 1, 0, 0x08, 0, 0, 1, 0x78])
         budget = 0
-        let rootLink = try ISO9660SUSPParser.parse(systemUse: absolute, skip: 0, reader: reader, volume: volume,
+        let rootLink = try ISO9660SUSPParser.parse(systemUse: Array(absolute), skip: 0, reader: reader, volume: volume,
             totalByteCount: UInt64(image.count), limits: .default, metadataBytes: &budget, cancellation: token)
         XCTAssertEqual(rootLink.symbolicLinkTarget, "/x")
 
         let rootAfterComponent = Data([0x53, 0x4c, 10, 1, 0, 0, 1, 0x78, 0x08, 0])
-        XCTAssertThrowsError(try ISO9660SUSPParser.parse(systemUse: rootAfterComponent, skip: 0, reader: reader,
+        XCTAssertThrowsError(try ISO9660SUSPParser.parse(systemUse: Array(rootAfterComponent), skip: 0, reader: reader,
             volume: volume, totalByteCount: UInt64(image.count), limits: .default,
             metadataBytes: &budget, cancellation: token)) { error in
             XCTAssertEqual((error as? ISOFilesystemFailure)?.status, .malformed)
         }
         let emptyComponent = Data([0x53, 0x4c, 7, 1, 0, 0, 0])
-        XCTAssertThrowsError(try ISO9660SUSPParser.parse(systemUse: emptyComponent, skip: 0, reader: reader,
+        XCTAssertThrowsError(try ISO9660SUSPParser.parse(systemUse: Array(emptyComponent), skip: 0, reader: reader,
             volume: volume, totalByteCount: UInt64(image.count), limits: .default,
             metadataBytes: &budget, cancellation: token)) { error in
             XCTAssertEqual((error as? ISOFilesystemFailure)?.status, .malformed)
         }
         let incompleteUTF8 = Data([0x53, 0x4c, 8, 1, 0, 1, 1, 0xc3])
-        XCTAssertThrowsError(try ISO9660SUSPParser.parse(systemUse: incompleteUTF8, skip: 0, reader: reader,
+        XCTAssertThrowsError(try ISO9660SUSPParser.parse(systemUse: Array(incompleteUTF8), skip: 0, reader: reader,
             volume: volume, totalByteCount: UInt64(image.count), limits: .default,
             metadataBytes: &budget, cancellation: token)) { error in
             XCTAssertEqual((error as? ISOFilesystemFailure)?.status, .incomplete)
@@ -659,9 +659,9 @@ final class ISO9660FilesystemReaderTests: XCTestCase {
         XCTAssertFalse(fallback.selection?.isDegraded ?? true)
 
         var unsupportedSUSP = makeImage()
-        let sp = Data([0x53, 0x50, 7, 1, 0xbe, 0xef, 0])
-        let er = Data([0x45, 0x52, 13, 1, 5, 0, 0, 1]) + Data("OTHER".utf8)
-        let records = record(id: [0], lba: 20, size: 2048, flags: 2, systemUse: sp + er)
+        let unsupportedSP = Data([0x53, 0x50, 7, 1, 0xbe, 0xef, 0])
+        let unsupportedER = Data([0x45, 0x52, 13, 1, 5, 0, 0, 1]) + Data("OTHER".utf8)
+        let records = record(id: [0], lba: 20, size: 2048, flags: 2, systemUse: unsupportedSP + unsupportedER)
             + record(id: [1], lba: 20, size: 2048, flags: 2)
         unsupportedSUSP.replaceSubrange((20 * block)..<(20 * block + records.count), with: records)
         let unsupportedReport = ISOStructureParser.parse(headerData: unsupportedSUSP,
@@ -698,7 +698,7 @@ final class ISO9660FilesystemReaderTests: XCTestCase {
         let fs = try ISO9660FilesystemReader(reader: SliceReader(image), report: report, totalByteCount: UInt64(image.count))
         var entries: [ISO9660FilesystemEntry] = []
         let selected = fs.enumerateEntries(cancellation: InspectionCancellationToken()) { entries.append($0) }
-        XCTAssertEqual(selected.status, .success, selected.message)
+        XCTAssertEqual(selected.status, .success, selected.message ?? "")
         XCTAssertEqual(selected.selection?.view, .joliet)
         XCTAssertEqual(entries.map(\.pathString), ["Ω.TXT"])
 
@@ -722,7 +722,7 @@ final class ISO9660FilesystemReaderTests: XCTestCase {
         mutableImage.replaceSubrange((25 * block)..<(25 * block + continuedName.count), with: continuedName)
         let continuationReader = SliceReader(mutableImage)
         var budget: UInt64 = 0
-        let attributes = try ISO9660SUSPParser.parse(systemUse: ce, skip: 0, reader: continuationReader,
+        let attributes = try ISO9660SUSPParser.parse(systemUse: Array(ce), skip: 0, reader: continuationReader,
             volume: volume, totalByteCount: UInt64(mutableImage.count), limits: .default,
             metadataBytes: &budget, cancellation: token)
         XCTAssertEqual(attributes.alternateName, "x")
@@ -733,7 +733,7 @@ final class ISO9660FilesystemReaderTests: XCTestCase {
         let nameAndContinuation = Data([0x4e, 0x4d, 7, 1, 1]) + Data("Lo".utf8)
             + suspCE(block: 25, offset: 0, length: UInt32(lastNamePart.count))
         budget = 0
-        let joinedName = try ISO9660SUSPParser.parse(systemUse: nameAndContinuation, skip: 0,
+        let joinedName = try ISO9660SUSPParser.parse(systemUse: Array(nameAndContinuation), skip: 0,
             reader: SliceReader(mutableImage), volume: volume, totalByteCount: UInt64(mutableImage.count),
             limits: .default, metadataBytes: &budget, cancellation: token)
         XCTAssertEqual(joinedName.alternateName, "Long")
@@ -741,7 +741,7 @@ final class ISO9660FilesystemReaderTests: XCTestCase {
         let truncatedBytes = Data(mutableImage.prefix(25 * block + continuedName.count - 1))
         let truncatedReader = SliceReader(truncatedBytes)
         budget = 0
-        XCTAssertThrowsError(try ISO9660SUSPParser.parse(systemUse: ce, skip: 0, reader: truncatedReader,
+        XCTAssertThrowsError(try ISO9660SUSPParser.parse(systemUse: Array(ce), skip: 0, reader: truncatedReader,
             volume: volume, totalByteCount: UInt64(truncatedBytes.count), limits: .default,
             metadataBytes: &budget, cancellation: token)) { error in
             XCTAssertEqual((error as? ISOFilesystemFailure)?.status, .incomplete)
@@ -750,7 +750,7 @@ final class ISO9660FilesystemReaderTests: XCTestCase {
         var shallow = ISOFilesystemLimits.default
         shallow.maximumSUSPContinuationDepth = 0
         budget = 0
-        XCTAssertThrowsError(try ISO9660SUSPParser.parse(systemUse: ce, skip: 0, reader: continuationReader,
+        XCTAssertThrowsError(try ISO9660SUSPParser.parse(systemUse: Array(ce), skip: 0, reader: continuationReader,
             volume: volume, totalByteCount: UInt64(mutableImage.count), limits: shallow,
             metadataBytes: &budget, cancellation: token)) { error in
             XCTAssertEqual((error as? ISOFilesystemFailure)?.status, .unsupported)
@@ -758,23 +758,23 @@ final class ISO9660FilesystemReaderTests: XCTestCase {
         var tinyBudget = ISOFilesystemLimits.default
         tinyBudget.maximumMetadataBytes = UInt64(continuedName.count - 1)
         budget = 0
-        XCTAssertThrowsError(try ISO9660SUSPParser.parse(systemUse: ce, skip: 0, reader: continuationReader,
+        XCTAssertThrowsError(try ISO9660SUSPParser.parse(systemUse: Array(ce), skip: 0, reader: continuationReader,
             volume: volume, totalByteCount: UInt64(mutableImage.count), limits: tinyBudget,
             metadataBytes: &budget, cancellation: token)) { error in
             XCTAssertEqual((error as? ISOFilesystemFailure)?.status, .unsupported)
         }
         let cancelled = InspectionCancellationToken(); cancelled.cancel()
-        XCTAssertThrowsError(try ISO9660SUSPParser.parse(systemUse: ce, skip: 0, reader: continuationReader,
+        XCTAssertThrowsError(try ISO9660SUSPParser.parse(systemUse: Array(ce), skip: 0, reader: continuationReader,
             volume: volume, totalByteCount: UInt64(mutableImage.count), limits: .default,
             metadataBytes: &budget, cancellation: cancelled)) { error in
             XCTAssertEqual((error as? ISOFilesystemFailure)?.status, .cancelled)
         }
         let badVersion = Data([0x53, 0x54, 4, 2])
-        XCTAssertThrowsError(try ISO9660SUSPParser.parse(systemUse: badVersion, skip: 0, reader: reader,
+        XCTAssertThrowsError(try ISO9660SUSPParser.parse(systemUse: Array(badVersion), skip: 0, reader: reader,
             volume: volume, totalByteCount: UInt64(image.count), limits: .default,
             metadataBytes: &budget, cancellation: token))
         let badCE = suspCE(block: 25, offset: 0, length: 1).enumerated().map { index, byte in index == 11 ? byte ^ 0xff : byte }
-        XCTAssertThrowsError(try ISO9660SUSPParser.parse(systemUse: Data(badCE), skip: 0, reader: reader,
+        XCTAssertThrowsError(try ISO9660SUSPParser.parse(systemUse: badCE, skip: 0, reader: reader,
             volume: volume, totalByteCount: UInt64(image.count), limits: .default,
             metadataBytes: &budget, cancellation: token))
     }
@@ -814,7 +814,7 @@ final class ISO9660FilesystemReaderTests: XCTestCase {
         let fs = try ISO9660FilesystemReader(reader: SliceReader(image), report: report, totalByteCount: UInt64(image.count))
         var entries: [ISO9660FilesystemEntry] = []
         let result = fs.enumerateEntries(cancellation: InspectionCancellationToken()) { entries.append($0) }
-        XCTAssertEqual(result.status, .success, result.message)
+        XCTAssertEqual(result.status, .success, result.message ?? "")
         XCTAssertEqual(result.selection?.view, .rockRidge)
         XCTAssertEqual(entries.map(\.pathString), ["MOVED", "MOVED/DATA"])
 
