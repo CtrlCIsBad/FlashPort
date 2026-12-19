@@ -438,8 +438,9 @@ final class ISO9660FilesystemReader {
                 let component = try ISO9660PathComponent(identifier: visibleIdentifier,
                     normalizeVersionSuffix: activeView != .rockRidge || rr.alternateName == nil)
                 if type == .regularFile && record.multiExtent {
-                    pending = PendingFile(identifier: identifier, component: component, extents: [record.extent],
+                    pending = PendingFile(identifier: identifier, component: component,
                                           alternateName: rr.alternateName, posixMetadata: rr.posixMetadata,
+                                          extents: [record.extent],
                                           // 0x0f contains the identity/interpretation flags; protection (0x10)
                                           // is tracked separately and the multi-extent bit (0x80) terminates the run.
                                           size: record.extent.byteLength, consistencyFlags: record.flags & 0x0f,
