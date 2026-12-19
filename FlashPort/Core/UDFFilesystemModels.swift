@@ -1,0 +1,45 @@
+import Foundation
+
+struct UDFPhysicalPartition: Equatable, Sendable {
+    let number: UInt16
+    let volumeSequenceNumber: UInt16
+    let startSector: UInt32
+    let blockCount: UInt32
+    let accessType: UInt32
+}
+
+struct UDFRecordedExtent: Equatable, Sendable {
+    /// Zero-based index into the logical volume's partition map table.
+    let partitionReferenceIndex: UInt16
+    let logicalBlockAddress: UInt32
+    let byteLength: UInt32
+    let byteOffset: UInt64
+}
+
+struct UDFFileSetMetadata: Equatable, Sendable {
+    let identifier: String
+    let sequenceExtent: UDFRecordedExtent
+    let descriptorLogicalBlock: UInt32
+    let rootDirectoryICB: UDFRecordedExtent
+}
+
+struct UDFVolumeMetadata: Equatable, Sendable {
+    let volumeIdentifier: String
+    let volumeSetIdentifier: String
+    let logicalVolumeIdentifier: String
+    let logicalBlockSize: UInt32
+    /// Binary-coded decimal value from the OSTA domain identifier suffix.
+    let revision: UInt16
+    let minimumReadRevision: UInt16
+    let isIntegrityClosed: Bool
+    let partition: UDFPhysicalPartition
+    let fileSet: UDFFileSetMetadata
+}
+
+struct UDFVolumeDiscovery: Equatable, Sendable {
+    let metadata: UDFVolumeMetadata
+    let anchorSector: UInt32
+    let descriptorSequenceSector: UInt32
+    let usedReserveSequence: Bool
+    let diagnostics: [String]
+}
