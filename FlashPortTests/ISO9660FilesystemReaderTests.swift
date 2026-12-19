@@ -651,7 +651,13 @@ final class ISO9660FilesystemReaderTests: XCTestCase {
         let fs = try ISO9660FilesystemReader(reader: SliceReader(image), report: report, totalByteCount: UInt64(image.count))
         XCTAssertEqual(fs.enumerateEntries(cancellation: InspectionCancellationToken()) { _ in }.status, .malformed)
 
-        let noExtension = makeImage()
+        var noExtension = makeImage()
+        let ordinaryRoot = record(id: [0], lba: 20, size: 2048, flags: 2)
+            + record(id: [1], lba: 20, size: 2048, flags: 2)
+        noExtension.replaceSubrange(
+            (20 * block)..<(20 * block + ordinaryRoot.count),
+            with: ordinaryRoot
+        )
         let (ordinary, token) = try filesystem(SliceReader(noExtension), noExtension)
         let fallback = ordinary.enumerateEntries(cancellation: token) { _ in }
         XCTAssertEqual(fallback.status, .success)
