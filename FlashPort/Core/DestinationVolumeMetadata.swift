@@ -44,6 +44,8 @@ struct DestinationVolumeMetadata: Equatable, Sendable {
     let unavailableProperties: [String]
     let propertyFailures: [String]
 
+    /// `verifiedBootVisibleLabel` must come from an independent filesystem-label verification,
+    /// never from either reported volume name or the selected folder name.
     init(
         filesystemType: String? = nil,
         formatDescription: String? = nil,
@@ -60,6 +62,7 @@ struct DestinationVolumeMetadata: Equatable, Sendable {
         supportsCaseSensitiveNames: Bool? = nil,
         supportsSymbolicLinks: Bool? = nil,
         providerStatus: DestinationProviderStatus = .unavailable,
+        verifiedBootVisibleLabel: String? = nil,
         unavailableProperties: [String] = [],
         propertyFailures: [String] = []
     ) {
@@ -80,7 +83,7 @@ struct DestinationVolumeMetadata: Equatable, Sendable {
         self.supportsCaseSensitiveNames = supportsCaseSensitiveNames
         self.supportsSymbolicLinks = supportsSymbolicLinks
         self.providerStatus = providerStatus
-        self.verifiedBootVisibleLabel = nil
+        self.verifiedBootVisibleLabel = verifiedBootVisibleLabel?.isEmpty == false ? verifiedBootVisibleLabel : nil
         self.unavailableProperties = unavailableProperties
         self.propertyFailures = propertyFailures
     }
