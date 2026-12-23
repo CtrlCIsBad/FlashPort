@@ -42,6 +42,9 @@
 		C00000000000000000000024 /* UDFDescriptorParserTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000024 /* UDFDescriptorParserTests.swift */; };
 		C00000000000000000000025 /* UDFFilesystemReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000025 /* UDFFilesystemReader.swift */; };
 		C00000000000000000000026 /* UDFFilesystemReaderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000026 /* UDFFilesystemReaderTests.swift */; };
+		C00000000000000000000027 /* BootAnalysisModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000027 /* BootAnalysisModels.swift */; };
+		C00000000000000000000028 /* ElToritoCatalogParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000028 /* ElToritoCatalogParser.swift */; };
+		C00000000000000000000029 /* ElToritoCatalogParserTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000029 /* ElToritoCatalogParserTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -93,6 +96,9 @@
 		B00000000000000000000024 /* UDFDescriptorParserTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UDFDescriptorParserTests.swift; sourceTree = "<group>"; };
 		B00000000000000000000025 /* UDFFilesystemReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UDFFilesystemReader.swift; sourceTree = "<group>"; };
 		B00000000000000000000026 /* UDFFilesystemReaderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UDFFilesystemReaderTests.swift; sourceTree = "<group>"; };
+		B00000000000000000000027 /* BootAnalysisModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BootAnalysisModels.swift; sourceTree = "<group>"; };
+		B00000000000000000000028 /* ElToritoCatalogParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ElToritoCatalogParser.swift; sourceTree = "<group>"; };
+		B00000000000000000000029 /* ElToritoCatalogParserTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ElToritoCatalogParserTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -162,6 +168,8 @@
 				B00000000000000000000022 /* UDFFilesystemModels.swift */,
 				B00000000000000000000023 /* UDFDescriptorParser.swift */,
 				B00000000000000000000025 /* UDFFilesystemReader.swift */,
+				B00000000000000000000027 /* BootAnalysisModels.swift */,
+				B00000000000000000000028 /* ElToritoCatalogParser.swift */,
 			);
 			path = Core;
 			sourceTree = "<group>";
@@ -216,6 +224,7 @@
 				B00000000000000000000020 /* ISO9660FilesystemReaderTests.swift */,
 				B00000000000000000000024 /* UDFDescriptorParserTests.swift */,
 				B00000000000000000000026 /* UDFFilesystemReaderTests.swift */,
+				B00000000000000000000029 /* ElToritoCatalogParserTests.swift */,
 			);
 			path = FlashPortTests;
 			sourceTree = "<group>";
@@ -349,6 +358,8 @@
 				C00000000000000000000022 /* UDFFilesystemModels.swift in Sources */,
 				C00000000000000000000023 /* UDFDescriptorParser.swift in Sources */,
 				C00000000000000000000025 /* UDFFilesystemReader.swift in Sources */,
+				C00000000000000000000027 /* BootAnalysisModels.swift in Sources */,
+				C00000000000000000000028 /* ElToritoCatalogParser.swift in Sources */,
 				C00000000000000000000019 /* ISOFilePicker.swift in Sources */,
 				C0000000000000000000001A /* ISOInspectionService.swift in Sources */,
 			);
@@ -369,6 +380,7 @@
 				C00000000000000000000020 /* ISO9660FilesystemReaderTests.swift in Sources */,
 				C00000000000000000000024 /* UDFDescriptorParserTests.swift in Sources */,
 				C00000000000000000000026 /* UDFFilesystemReaderTests.swift in Sources */,
+				C00000000000000000000029 /* ElToritoCatalogParserTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
