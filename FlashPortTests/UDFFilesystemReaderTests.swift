@@ -58,7 +58,7 @@ final class UDFFilesystemReaderTests: XCTestCase {
         let remainder = UInt32(clamping: data.count - 2048)
         place(fe(block: 2, type: 4, layout: 1, size: UInt32(clamping: data.count),
                  allocation: longAD(6, length: 2048) + longAD(9, length: remainder)), at: 2, in: &image)
-        XCTAssertEqual(walk(Reader(image)).value?.filter { $0.path.first == "child" }.count, 3)
+        XCTAssertEqual(walk(Reader(image)).value?.filter { $0.path.count == 2 && $0.path.first == "child" }.count, 3)
 
         let next = fid([8, 90], block: 7, child: 4)
         place(parent + Array(repeating: 0, count: 2048 - parent.count), at: 6, in: &image)
