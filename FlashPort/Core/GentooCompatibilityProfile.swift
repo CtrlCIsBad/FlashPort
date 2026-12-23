@@ -35,7 +35,7 @@ enum GentooCompatibilityProfile {
         var findings = genericPlan.findings
         var actions = genericPlan.requiredActions
         var proposals: [GentooCorrectionProposal] = []
-        var isComplete = genericPlan.isComplete && os.isComplete
+        let isComplete = genericPlan.isComplete && os.isComplete
         var relevant: [(BootConfigurationDependency, GentooLabelDependencyKind)] = []
 
         guard let bootConfiguration, bootConfiguration.isComplete,

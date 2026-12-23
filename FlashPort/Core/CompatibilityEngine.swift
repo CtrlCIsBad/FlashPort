@@ -126,11 +126,9 @@ enum CompatibilityEngine {
         }
 
         let sensitive = request.destination.supportsCaseSensitiveNames
-        var pathCollision = false
         for (index, key) in byPath.keys.sorted().enumerated() {
             if index % 256 == 0 && cancellation.isCancelled { return cancelledPlan() }
             guard let matches = byPath[key], matches.count > 1 else { continue }
-            pathCollision = true
             finding("duplicate-source-path-\(key)", .pathCollision, .requiredAction,
                     "Multiple source entries normalize to the same destination path.", path: matches.first?.path)
             action("resolve-path-\(key)", .resolvePathCollision,
@@ -147,7 +145,6 @@ enum CompatibilityEngine {
                     if index % 256 == 0 && cancellation.isCancelled { return cancelledPlan() }
                     guard let matches = folded[key], matches.count > 1 else { continue }
                     guard Set(matches.map({ normalizedPath($0.path) })).count > 1 else { continue }
-                    pathCollision = true
                     finding("case-path-collision-\(key)", .pathCollision, .requiredAction,
                             "Names differing only by case collide on the reported case-insensitive destination.", path: matches.first?.path)
                     action("resolve-case-path-\(key)", .resolvePathCollision,

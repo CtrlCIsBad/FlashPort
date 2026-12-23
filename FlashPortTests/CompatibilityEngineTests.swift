@@ -193,7 +193,7 @@ final class CompatibilityEngineTests: XCTestCase {
             efiCandidates: [efiCandidate()], bootConfiguration: emptyBoot, destination: metadata))
         XCTAssertTrue(plan.findings.contains { $0.id == "volume-root" })
         XCTAssertTrue(plan.findings.contains { $0.message.contains("does not establish that it is USB") })
-        XCTAssertTrue(plan.findings.contains { $0.message.contains("not read-only") && $0.message.contains("does not establish") })
+        XCTAssertTrue(plan.findings.contains { $0.message.contains("not reported read-only") && $0.message.contains("does not establish") })
         XCTAssertTrue(plan.findings.contains { $0.message.contains("internal-bus volume") })
         XCTAssertTrue(plan.findings.contains { $0.id == "destination-local" })
     }
