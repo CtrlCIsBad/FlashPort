@@ -262,7 +262,7 @@ final class UDFDescriptorParserTests: XCTestCase {
         let cases: [(Int, UInt16, ISOFilesystemReadStatus, String)] = [
             (442, 0x0100, .unsupported, "another volume"),
             (444, 0x3412, .malformed, "missing physical partition"),
-            (258, partitionNumber, .malformed, "partition map index"),
+            (256, partitionNumber, .malformed, "partition map index"),
             (440, 0x0602, .unsupported, "Type 1"),
             (440, 0x0501, .malformed, "map length"),
             (268, 2, .unsupported, "one UDF partition map"),
