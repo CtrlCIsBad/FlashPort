@@ -50,6 +50,9 @@
 		C0000000000000000000002C /* BootConfigurationModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0000000000000000000002C /* BootConfigurationModels.swift */; };
 		C0000000000000000000002D /* BootConfigurationAnalyzer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0000000000000000000002D /* BootConfigurationAnalyzer.swift */; };
 		C0000000000000000000002E /* BootConfigurationAnalyzerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0000000000000000000002E /* BootConfigurationAnalyzerTests.swift */; };
+		C0000000000000000000002F /* OSIdentificationModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0000000000000000000002F /* OSIdentificationModels.swift */; };
+		C00000000000000000000030 /* OSIdentificationAnalyzer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000030 /* OSIdentificationAnalyzer.swift */; };
+		C00000000000000000000031 /* OSIdentificationAnalyzerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000031 /* OSIdentificationAnalyzerTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -109,6 +112,9 @@
 		B0000000000000000000002C /* BootConfigurationModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BootConfigurationModels.swift; sourceTree = "<group>"; };
 		B0000000000000000000002D /* BootConfigurationAnalyzer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BootConfigurationAnalyzer.swift; sourceTree = "<group>"; };
 		B0000000000000000000002E /* BootConfigurationAnalyzerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BootConfigurationAnalyzerTests.swift; sourceTree = "<group>"; };
+		B0000000000000000000002F /* OSIdentificationModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OSIdentificationModels.swift; sourceTree = "<group>"; };
+		B00000000000000000000030 /* OSIdentificationAnalyzer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OSIdentificationAnalyzer.swift; sourceTree = "<group>"; };
+		B00000000000000000000031 /* OSIdentificationAnalyzerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OSIdentificationAnalyzerTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -183,6 +189,8 @@
 				B0000000000000000000002A /* EFIBootloaderInspector.swift */,
 				B0000000000000000000002C /* BootConfigurationModels.swift */,
 				B0000000000000000000002D /* BootConfigurationAnalyzer.swift */,
+				B0000000000000000000002F /* OSIdentificationModels.swift */,
+				B00000000000000000000030 /* OSIdentificationAnalyzer.swift */,
 			);
 			path = Core;
 			sourceTree = "<group>";
@@ -240,6 +248,7 @@
 				B00000000000000000000029 /* ElToritoCatalogParserTests.swift */,
 				B0000000000000000000002B /* EFIBootloaderInspectorTests.swift */,
 				B0000000000000000000002E /* BootConfigurationAnalyzerTests.swift */,
+				B00000000000000000000031 /* OSIdentificationAnalyzerTests.swift */,
 			);
 			path = FlashPortTests;
 			sourceTree = "<group>";
@@ -378,6 +387,8 @@
 				C0000000000000000000002A /* EFIBootloaderInspector.swift in Sources */,
 				C0000000000000000000002C /* BootConfigurationModels.swift in Sources */,
 				C0000000000000000000002D /* BootConfigurationAnalyzer.swift in Sources */,
+				C0000000000000000000002F /* OSIdentificationModels.swift in Sources */,
+				C00000000000000000000030 /* OSIdentificationAnalyzer.swift in Sources */,
 				C00000000000000000000019 /* ISOFilePicker.swift in Sources */,
 				C0000000000000000000001A /* ISOInspectionService.swift in Sources */,
 			);
@@ -401,6 +412,7 @@
 				C00000000000000000000029 /* ElToritoCatalogParserTests.swift in Sources */,
 				C0000000000000000000002B /* EFIBootloaderInspectorTests.swift in Sources */,
 				C0000000000000000000002E /* BootConfigurationAnalyzerTests.swift in Sources */,
+				C00000000000000000000031 /* OSIdentificationAnalyzerTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
