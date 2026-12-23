@@ -63,7 +63,11 @@ struct SystemDestinationVolumeResourceReader: DestinationVolumeResourceReading {
                 return nil
             }
         }
-        snapshot.filesystemType = try query("filesystemType", key: .volumeTypeNameKey) { $0.volumeTypeName }
+        if #available(iOS 16.4, *) {
+            snapshot.filesystemType = try query("filesystemType", key: .volumeTypeNameKey) { $0.volumeTypeName }
+        } else {
+            snapshot.unavailableProperties.append("filesystemType")
+        }
         snapshot.formatDescription = try query("formatDescription", key: .volumeLocalizedFormatDescriptionKey) { $0.volumeLocalizedFormatDescription }
         snapshot.volumeName = try query("volumeName", key: .volumeNameKey) { $0.volumeName }
         snapshot.localizedName = try query("localizedName", key: .volumeLocalizedNameKey) { $0.volumeLocalizedName }
