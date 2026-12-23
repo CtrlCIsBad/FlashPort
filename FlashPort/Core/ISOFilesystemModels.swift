@@ -140,6 +140,7 @@ struct ISOFilesystemLimits: Equatable, Sendable {
     var maximumPathLength = 4_096
     var maximumReadBytes = 64 * 1024
     var maximumSUSPContinuationDepth = 8
+    var maximumUDFAllocationContinuationDepth = 128
 
     static let `default` = ISOFilesystemLimits()
 }

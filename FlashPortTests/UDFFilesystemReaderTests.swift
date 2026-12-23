@@ -11,9 +11,11 @@ final class UDFFilesystemReaderTests: XCTestCase {
         var reads: [(UInt64, Int)] = []
         var truncateAt: UInt64?
         var onRead: (() -> Void)?
+        var advertisedLength: UInt64?
+        var distantPayload: (offset: UInt64, bytes: [UInt8])?
 
         init(_ image: [UInt8]) { self.image = image }
-        var expectedByteCount: UInt64? { UInt64(image.count) }
+        var expectedByteCount: UInt64? { advertisedLength ?? UInt64(image.count) }
         func readNextChunk(maxLength: Int) throws -> Data {
             XCTFail("UDF traversal must use slice reads")
             return Data()
@@ -22,6 +24,11 @@ final class UDFFilesystemReaderTests: XCTestCase {
         func readSlice(at offset: UInt64, length: Int) throws -> Data? {
             reads.append((offset, length))
             onRead?()
+            if let payload = distantPayload, offset >= payload.offset,
+               let start = Int(exactly: offset - payload.offset), start <= payload.bytes.count,
+               length <= payload.bytes.count - start {
+                return Data(payload.bytes[start..<(start + length)])
+            }
             guard let start = Int(exactly: offset), start <= image.count,
                   length <= image.count - start else { return nil }
             let end = start + length - (offset == truncateAt ? 1 : 0)
@@ -56,14 +63,14 @@ final class UDFFilesystemReaderTests: XCTestCase {
         place(Array(data.prefix(2048)), at: 6, in: &image)
         place(Array(data.dropFirst(2048)), at: 9, in: &image)
         let remainder = UInt32(clamping: data.count - 2048)
-        place(fe(block: 2, type: 4, layout: 1, size: UInt32(clamping: data.count),
+        place(fe(block: 2, type: 4, layout: 1, size: UInt64(data.count),
                  allocation: longAD(6, length: 2048) + longAD(9, length: remainder)), at: 2, in: &image)
         XCTAssertEqual(walk(Reader(image)).value?.filter { $0.path.count == 2 && $0.path.first == "child" }.count, 3)
 
         let next = fid([8, 90], block: 7, child: 4)
         place(parent + Array(repeating: 0, count: 2048 - parent.count), at: 6, in: &image)
         place(next, at: 7, in: &image)
-        place(fe(block: 2, type: 4, layout: 0, size: UInt32(clamping: 2048 + next.count),
+        place(fe(block: 2, type: 4, layout: 0, size: UInt64(2048 + next.count),
                  allocation: shortAD(6, length: 2048) + shortAD(7, length: UInt32(clamping: next.count))),
               at: 2, in: &image)
         XCTAssertTrue(walk(Reader(image)).value?.contains { $0.pathString == "child/Z" } == true)
@@ -102,6 +109,29 @@ final class UDFFilesystemReaderTests: XCTestCase {
         let file = walk(Reader(image)).value?.first { $0.pathString == "file;1" }
         XCTAssertEqual(file?.logicalSize, 0)
         XCTAssertEqual(file?.allocation, .recorded([]))
+    }
+
+    func testZeroLengthAllocationDescriptorTrailingData() {
+        for layout: UInt16 in [0, 1] {
+            var image = makeImage()
+            let recorded = layout == 0
+                ? shortAD(8, length: 3)
+                : longAD(8, length: 3)
+            let zero = layout == 0
+                ? shortAD(0, length: 0)
+                : longAD(0, length: 0)
+
+            place(fe(block: 3, type: 5, layout: layout, size: 3,
+                     allocation: recorded + zero + zero),
+                  at: 3, in: &image)
+            XCTAssertEqual(walk(Reader(image)).status, .success)
+
+            place(fe(block: 3, type: 5, layout: layout, size: 3,
+                     allocation: recorded + zero + recorded),
+                  at: 3, in: &image)
+            assertFailure(walk(Reader(image)), .malformed,
+                          "zero-length allocation descriptor")
+        }
     }
 
     func testMalformedDescriptorsAndBounds() {
@@ -155,13 +185,192 @@ final class UDFFilesystemReaderTests: XCTestCase {
             place(fe(block: 3, type: type, layout: layout, strategy: strategy, tag: tag), at: 3, in: &image)
             assertFailure(walk(Reader(image)), .unsupported, message)
         }
-        let extentTypes: [UInt32] = [0x4000_0000, 0x8000_0000, 0xc000_0000]
+        let extentTypes: [UInt32] = [0x4000_0000, 0x8000_0000]
         for flag in extentTypes {
             var image = makeImage()
-            place(fe(block: 3, type: 5, layout: 0, size: 3, allocation: shortAD(8, length: flag | 3)),
-                  at: 3, in: &image)
+            place(fe(block: 2, type: 4, layout: 0, size: 4, allocation: shortAD(8, length: flag | 4)),
+                  at: 2, in: &image)
             assertFailure(walk(Reader(image)), .unsupported, "extents")
         }
+        var image = makeImage()
+        place(fe(block: 3, type: 5, layout: 0, size: 3, allocation: shortAD(8, length: 0xc000_0003)),
+              at: 3, in: &image)
+        assertFailure(walk(Reader(image)), .malformed, "continuation extent size")
+    }
+
+    func testShortContinuationChainAndCrossExtentRead() throws {
+        var image = makeImage()
+        place(fe(block: 3, type: 5, layout: 0, size: 2051,
+                 allocation: shortAD(8, length: 2048) + shortAD(10, length: 0xc000_0800)), at: 3, in: &image)
+        place(aed(block: 10, allocation: shortAD(11, length: 0xc000_0800)), at: 10, in: &image)
+        place(aed(block: 11, allocation: shortAD(9, length: 3) + shortAD(0, length: 0)), at: 11, in: &image)
+        place(Array(repeating: 0x31, count: 2048), at: 8, in: &image)
+        place([0x41, 0x42, 0x43], at: 9, in: &image)
+        let reader = Reader(image)
+        let fs = filesystem(reader)
+        let file = try entry(fs)
+        XCTAssertEqual(file.allocation, .recorded([extent(8, length: 2048), extent(9, length: 3)]))
+        reader.reads.removeAll()
+        let result = fs.readFileRange(file, offset: 2046, length: 5, cancellation: InspectionCancellationToken())
+        XCTAssertEqual(result.value, Data([0x31, 0x31, 0x41, 0x42, 0x43]))
+        XCTAssertEqual(reader.reads.map { $0.1 }, [2, 3])
+    }
+
+    func testLongContinuationForDirectoryAndSparseFile() throws {
+        var image = makeImage()
+        let directoryLength = fid([], block: 6, child: 1, flags: 0x0a).count
+            + fid([16, 0x6c, 0x34], block: 6, child: 4).count
+        place(fe(block: 2, type: 4, layout: 1, size: UInt64(directoryLength),
+                 allocation: longAD(10, length: 0xc000_0800)), at: 2, in: &image)
+        place(aed(block: 10, allocation: longAD(6, length: UInt32(clamping: directoryLength))), at: 10, in: &image)
+        place(fe(block: 3, type: 5, layout: 1, size: 6147,
+                 allocation: longAD(8, length: 2048) + longAD(11, length: 0xc000_0800)), at: 3, in: &image)
+        let table = longAD(7, length: 0x4000_0800) + longAD(0, length: 0x8000_0800) + longAD(9, length: 3)
+        place(aed(block: 11, allocation: table), at: 11, in: &image)
+        place(Array(repeating: 0x51, count: 2048), at: 8, in: &image)
+        place(Array(repeating: 0xff, count: 2048), at: 7, in: &image)
+        place([0x61, 0x62, 0x63], at: 9, in: &image)
+        let reader = Reader(image)
+        let fs = filesystem(reader)
+        let file = try entry(fs)
+        XCTAssertEqual(file.allocation, .extents([.recorded(extent(8, length: 2048)),
+                                                   .allocatedButUnrecorded(extent(7, length: 2048)),
+                                                   .unallocated(byteLength: 2048), .recorded(extent(9, length: 3))]))
+        XCTAssertTrue(walk(reader).value?.contains { $0.pathString == "child/水" } == true)
+        reader.reads.removeAll()
+        let result = fs.readFileRange(file, offset: 2047, length: 4100, cancellation: InspectionCancellationToken())
+        XCTAssertEqual(result.value, Data([0x51] + Array(repeating: 0, count: 4096) + [0x61, 0x62, 0x63]))
+        XCTAssertEqual(reader.reads.map { $0.0 }, [diskOffset(8) + 2047, diskOffset(9)])
+        reader.reads.removeAll()
+        XCTAssertEqual(fs.readFileRange(file, offset: 4095, length: 2, cancellation: InspectionCancellationToken()).value,
+                       Data([0, 0]))
+        XCTAssertTrue(reader.reads.isEmpty)
+    }
+
+    func testContinuationValidationAndLimits() {
+        var image = makeImage()
+        place(fe(block: 3, type: 5, layout: 1, size: 3, allocation: longAD(11, length: 0xc000_0800)), at: 3, in: &image)
+        let correct = aed(block: 11, allocation: longAD(8, length: 3))
+        let badCases: [(record: [UInt8], message: String)] = [
+            (aed(block: 11, allocation: longAD(11, length: 0xc000_0800)), "cycle"),
+            (aed(block: 10, allocation: longAD(8, length: 3)), "tag location"),
+            (aed(block: 11, allocation: longAD(8, length: 3), previous: 3), "fields or length"),
+            (aed(block: 11, allocation: [0]), "Misaligned"),
+            (aed(block: 11, allocation: longAD(15, length: 0xc000_0800)), "partition bounds"),
+            (aed(block: 11, allocation: longAD(10, length: 0xc000_0800, reference: 7)), "partition reference"),
+            (aed(block: 11, allocation: longAD(10, length: 0xc000_0800) + longAD(8, length: 3)), "placement")
+        ]
+        for (record, message) in badCases {
+            place(record, at: 11, in: &image)
+            assertFailure(walk(Reader(image)), .malformed, message)
+        }
+        var badCRC = correct
+        badCRC[8] ^= 1
+        checksum(in: &badCRC)
+        place(badCRC, at: 11, in: &image)
+        assertFailure(walk(Reader(image)), .malformed, "descriptor CRC")
+        var badCoverage = correct
+        seal(258, block: 11, in: &badCoverage)
+        place(badCoverage, at: 11, in: &image)
+        assertFailure(walk(Reader(image)), .malformed, "CRC coverage")
+        var badChecksum = correct
+        badChecksum[4] ^= 1
+        place(badChecksum, at: 11, in: &image)
+        assertFailure(walk(Reader(image)), .malformed, "checksum")
+        var badLength = correct
+        put(2048, at: 20, width: 4, in: &badLength)
+        seal(258, block: 11, crcEnd: 24, in: &badLength)
+        place(badLength, at: 11, in: &image)
+        assertFailure(walk(Reader(image)), .malformed, "fields or length")
+
+        place(correct, at: 11, in: &image)
+        let truncated = Reader(image)
+        truncated.truncateAt = diskOffset(11)
+        assertFailure(walk(truncated), .incomplete, "incomplete slice")
+        let cancellation = InspectionCancellationToken()
+        let cancelling = Reader(image)
+        cancelling.onRead = { [weak reader = cancelling] in
+            if reader?.reads.last?.0 == self.diskOffset(11) { cancellation.cancel() }
+        }
+        assertFailure(walk(cancelling, cancellation: cancellation), .cancelled)
+        var limits = ISOFilesystemLimits.default
+        limits.maximumUDFAllocationContinuationDepth = 0
+        assertFailure(walk(Reader(image), limits: limits), .unsupported, "continuation depth")
+        limits = .default
+        limits.maximumExtentCount = 1
+        assertFailure(walk(Reader(image), limits: limits), .unsupported, "extent limit")
+        limits = .default
+        limits.maximumMetadataBytes = 3 * 2048
+        assertFailure(walk(Reader(image), limits: limits), .unsupported, "metadata budget")
+    }
+
+    func testReadsPastFourGiBWithSparseBackingReader() throws {
+        let holeLength: UInt32 = 0x3fff_f800
+        let fileBlock: UInt32 = 2_200_000
+        let fileOffset = UInt64(holeLength) * 5
+        var image = makeImage()
+        let holes = Array(repeating: shortAD(0, length: 0x8000_0000 | holeLength), count: 5).flatMap { $0 }
+        place(fe(block: 3, type: 5, layout: 0, size: fileOffset + 3,
+                 allocation: holes + shortAD(fileBlock, length: 3)), at: 3, in: &image)
+        let reader = Reader(image)
+        reader.advertisedLength = diskOffset(Int(fileBlock) + 1)
+        reader.distantPayload = (diskOffset(Int(fileBlock)), [1, 2, 3])
+        let fs = filesystem(reader, partitionBlocks: fileBlock + 1)
+        let file = try entry(fs)
+        XCTAssertGreaterThan(file.logicalSize, UInt64(UInt32.max))
+        reader.reads.removeAll()
+        let result = fs.readFileRange(file, offset: fileOffset - 2, length: 5, cancellation: InspectionCancellationToken())
+        XCTAssertEqual(result.value, Data([0, 0, 1, 2, 3]))
+        XCTAssertEqual(reader.reads.map { $0.0 }, [diskOffset(Int(fileBlock))])
+    }
+
+    func testEmbeddedReadsAndFileRangeFailures() throws {
+        let reader = Reader(makeImage())
+        let fs = filesystem(reader)
+        let embedded = try entry(fs, path: "child/水")
+        let file = try entry(fs)
+        let token = InspectionCancellationToken()
+        XCTAssertEqual(fs.readFileRange(embedded, offset: 1, length: 1, cancellation: token).value, Data([2]))
+        XCTAssertEqual(fs.readFileRange(file, offset: 3, length: 0, cancellation: token).value, Data())
+        reader.reads.removeAll()
+        XCTAssertEqual(fs.readFileRange(file, offset: UInt64.max, length: 2, cancellation: token).status, .malformed)
+        XCTAssertEqual(fs.readFileRange(file, offset: 2, length: 2, cancellation: token).status, .malformed)
+        XCTAssertEqual(fs.readFileRange(file, offset: 0, length: -1, cancellation: token).status, .unsupported)
+        XCTAssertEqual(fs.readFileRange(file, offset: 0, length: 65_537, cancellation: token).status, .unsupported)
+        let forged = UDFRecordedExtent(partitionReferenceIndex: 0, logicalBlockAddress: 8, byteLength: 3, byteOffset: 0)
+        let invalid = UDFFilesystemEntry(path: file.path, type: .regularFile, icb: file.icb, logicalSize: 3,
+                                         allocation: .recorded([forged]))
+        XCTAssertEqual(fs.readFileRange(invalid, offset: 0, length: 1, cancellation: token).status, .malformed)
+        let invalidTail = UDFFilesystemEntry(path: file.path, type: .regularFile, icb: file.icb, logicalSize: 3,
+                                             allocation: .extents([.recorded(extent(8, length: 3)),
+                                                                   .allocatedButUnrecorded(extent(12, length: 2048))]))
+        XCTAssertEqual(fs.readFileRange(invalidTail, offset: 0, length: 1, cancellation: token).status, .malformed)
+        XCTAssertTrue(reader.reads.isEmpty)
+        let forgedEmbedded = UDFFilesystemEntry(path: embedded.path, type: .regularFile, icb: embedded.icb,
+                                                logicalSize: 2, allocation: .embedded(byteOffset: diskOffset(4) + 180, byteLength: 2))
+        XCTAssertEqual(fs.readFileRange(forgedEmbedded, offset: 0, length: 1, cancellation: token).status, .malformed)
+        reader.truncateAt = diskOffset(8)
+        XCTAssertEqual(fs.readFileRange(file, offset: 0, length: 3, cancellation: token).status, .incomplete)
+        reader.onRead = { token.cancel() }
+        XCTAssertEqual(fs.readFileRange(file, offset: 0, length: 3, cancellation: token).status, .cancelled)
+    }
+
+    func testPreallocatedFileTailDoesNotExtendLogicalEOF() throws {
+        var image = makeImage()
+        let table = shortAD(8, length: 3) + shortAD(9, length: 0x4000_0800)
+        place(fe(block: 3, type: 5, layout: 0, size: 3, allocation: table), at: 3, in: &image)
+        place([1, 2, 3], at: 8, in: &image)
+        let reader = Reader(image)
+        var limits = ISOFilesystemLimits.default
+        limits.maximumReadBytes = 2
+        let fs = filesystem(reader, limits: limits)
+        let file = try entry(fs)
+        reader.reads.removeAll()
+        let token = InspectionCancellationToken()
+        XCTAssertEqual(fs.readFileRange(file, offset: 1, length: 2, cancellation: token).value, Data([2, 3]))
+        XCTAssertEqual(fs.readFileRange(file, offset: 3, length: 1, cancellation: token).status, .malformed)
+        XCTAssertEqual(fs.readFileRange(file, offset: 0, length: 3, cancellation: token).status, .unsupported)
+        XCTAssertEqual(reader.reads.map { $0.0 }, [diskOffset(8) + 1])
     }
 
     func testTruncationCancellationAndResourceLimits() {
@@ -202,13 +411,24 @@ final class UDFFilesystemReaderTests: XCTestCase {
     private func walk(_ reader: Reader, limits: ISOFilesystemLimits = .default,
                       cancellation: InspectionCancellationToken = InspectionCancellationToken())
         -> ISOFilesystemReadResult<[UDFFilesystemEntry]> {
-        let partition = UDFPhysicalPartition(number: 7, volumeSequenceNumber: 1, startSector: 4, blockCount: 12, accessType: 1)
+        filesystem(reader, limits: limits).enumerateEntries(cancellation: cancellation)
+    }
+
+    private func filesystem(_ reader: Reader, limits: ISOFilesystemLimits = .default,
+                            partitionBlocks: UInt32 = 12) -> UDFFilesystemReader {
+        let partition = UDFPhysicalPartition(number: 7, volumeSequenceNumber: 1, startSector: 4,
+                                             blockCount: partitionBlocks, accessType: 1)
         let set = UDFFileSetMetadata(identifier: "test", sequenceExtent: extent(0, length: 2048),
                                      descriptorLogicalBlock: 0, rootDirectoryICB: extent(1, length: 2048))
         let volume = UDFVolumeMetadata(volumeIdentifier: "test", volumeSetIdentifier: "test", logicalVolumeIdentifier: "test",
                                        logicalBlockSize: 2048, revision: 0x0102, minimumReadRevision: 0x0102,
                                        isIntegrityClosed: true, partition: partition, fileSet: set)
-        return UDFFilesystemReader(reader: reader, volume: volume, limits: limits).enumerateEntries(cancellation: cancellation)
+        return UDFFilesystemReader(reader: reader, volume: volume, limits: limits)
+    }
+
+    private func entry(_ filesystem: UDFFilesystemReader, path: String = "file;1") throws -> UDFFilesystemEntry {
+        let result = filesystem.enumerateEntries(cancellation: InspectionCancellationToken())
+        return try XCTUnwrap(result.value?.first { $0.pathString == path }, result.message ?? "")
     }
 
     private func assertFailure(_ result: ISOFilesystemReadResult<[UDFFilesystemEntry]>, _ status: ISOFilesystemReadStatus,
@@ -230,7 +450,7 @@ final class UDFFilesystemReaderTests: XCTestCase {
         ], in: &image)
         let nested = fid([], block: 6, child: 1, flags: 0x0a) + fid([16, 0x6c, 0x34], block: 6, child: 4)
         let length = UInt32(clamping: nested.count)
-        place(fe(block: 2, type: 4, layout: 0, size: length, allocation: shortAD(6, length: length)), at: 2, in: &image)
+        place(fe(block: 2, type: 4, layout: 0, size: UInt64(length), allocation: shortAD(6, length: length)), at: 2, in: &image)
         place(nested, at: 6, in: &image)
         place(fe(block: 3, type: 5, layout: 1, size: 3, allocation: longAD(8, length: 3)), at: 3, in: &image)
         place(fe(block: 4, type: 5, layout: 3, size: 2, allocation: [1, 2]), at: 4, in: &image)
@@ -240,7 +460,7 @@ final class UDFFilesystemReaderTests: XCTestCase {
     private func writeRoot(_ children: [[UInt8]], in image: inout [UInt8]) {
         var data = fid([], block: 1, child: 1, flags: 0x0a)
         children.forEach { data.append(contentsOf: $0) }
-        place(fe(block: 1, type: 4, layout: 3, size: UInt32(clamping: data.count), allocation: data), at: 1, in: &image)
+        place(fe(block: 1, type: 4, layout: 3, size: UInt64(data.count), allocation: data), at: 1, in: &image)
     }
 
     private func diskOffset(_ block: Int) -> UInt64 { UInt64((partitionStart + block) * blockSize) }
@@ -256,16 +476,26 @@ final class UDFFilesystemReaderTests: XCTestCase {
     }
 
     private func fe(block: UInt32, type: UInt8, layout: UInt16, strategy: UInt16 = 4, tag: UInt16 = 261,
-                    size: UInt32 = 0, allocation: [UInt8] = []) -> [UInt8] {
+                    size: UInt64 = 0, allocation: [UInt8] = []) -> [UInt8] {
         var bytes = [UInt8](repeating: 0, count: 176)
         put(UInt32(strategy), at: 20, width: 2, in: &bytes)
         put(1, at: 24, width: 2, in: &bytes)
         bytes[27] = type
         put(UInt32(layout), at: 34, width: 2, in: &bytes)
-        put(size, at: 56, width: 4, in: &bytes)
+        put(UInt32(truncatingIfNeeded: size), at: 56, width: 4, in: &bytes)
+        put(UInt32(truncatingIfNeeded: size >> 32), at: 60, width: 4, in: &bytes)
         put(UInt32(clamping: allocation.count), at: 172, width: 4, in: &bytes)
         bytes.append(contentsOf: allocation)
         seal(tag, block: block, in: &bytes)
+        return bytes
+    }
+
+    private func aed(block: UInt32, allocation: [UInt8], previous: UInt32 = 0) -> [UInt8] {
+        var bytes = [UInt8](repeating: 0, count: 24)
+        put(previous, at: 16, width: 4, in: &bytes)
+        put(UInt32(clamping: allocation.count), at: 20, width: 4, in: &bytes)
+        bytes.append(contentsOf: allocation)
+        seal(258, block: block, crcEnd: 24, in: &bytes)
         return bytes
     }
 
@@ -296,13 +526,14 @@ final class UDFFilesystemReaderTests: XCTestCase {
         return bytes
     }
 
-    private func seal(_ tag: UInt16, block: UInt32, in bytes: inout [UInt8]) {
+    private func seal(_ tag: UInt16, block: UInt32, crcEnd: Int? = nil, in bytes: inout [UInt8]) {
         put(UInt32(tag), at: 0, width: 2, in: &bytes)
         bytes[2] = 2
         put(block, at: 12, width: 4, in: &bytes)
-        put(UInt32(clamping: bytes.count - 16), at: 10, width: 2, in: &bytes)
+        let end = crcEnd ?? bytes.count
+        put(UInt32(clamping: end - 16), at: 10, width: 2, in: &bytes)
         var crc: UInt16 = 0
-        for byte in bytes.dropFirst(16) {
+        for byte in bytes[16..<end] {
             crc ^= UInt16(byte) << 8
             for _ in 0..<8 { crc = (crc << 1) ^ (crc & 0x8000 == 0 ? 0 : 0x1021) }
         }

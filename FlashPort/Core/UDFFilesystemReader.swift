@@ -21,21 +21,10 @@ struct UDFFilesystemReader {
     /// A failed traversal returns no entries. The root itself is omitted.
     func enumerateEntries(cancellation: InspectionCancellationToken) -> ISOFilesystemReadResult<[UDFFilesystemEntry]> {
         do {
-            try UDFDescriptorParser.checkCancellation(cancellation)
-            guard let byteCount = totalByteCount ?? reader.expectedByteCount else {
-                throw ISOFilesystemFailure(.incomplete, "UDF traversal requires an image length.")
-            }
-            guard volume.revision == 0x0102, volume.logicalBlockSize == 2048, limits.maximumReadBytes > 0 else {
-                throw unsupported("UDF traversal requires revision 1.02, 2048-byte blocks and a positive read limit.")
-            }
             guard limits.maximumDepth >= 0, limits.maximumEntryCount >= 0 else {
                 throw unsupported("Invalid UDF traversal limits.")
             }
-            let partitionEnd = (UInt64(volume.partition.startSector) + UInt64(volume.partition.blockCount)) * UInt64(blockSize)
-            guard partitionEnd <= byteCount else {
-                throw ISOFilesystemFailure(.incomplete, "The UDF partition extends beyond the image.")
-            }
-            var reads = MetadataReads(reader: reader, byteCount: byteCount, limits: limits, cancellation: cancellation)
+            var reads = try makeReads(cancellation)
             let entries = try walk(reads: &reads)
             try UDFDescriptorParser.checkCancellation(cancellation)
             return .success(entries)
@@ -46,6 +35,98 @@ struct UDFFilesystemReader {
         } catch {
             return .failure(.ioFailure, error.localizedDescription)
         }
+    }
+
+    private func makeReads(_ cancellation: InspectionCancellationToken) throws -> MetadataReads {
+        try UDFDescriptorParser.checkCancellation(cancellation)
+        guard let byteCount = totalByteCount ?? reader.expectedByteCount else {
+            throw ISOFilesystemFailure(.incomplete, "UDF reading requires an image length.")
+        }
+        guard volume.revision == 0x0102, volume.minimumReadRevision <= 0x0102,
+              volume.logicalBlockSize == 2048, volume.partition.volumeSequenceNumber == 1,
+              limits.maximumReadBytes > 0 else {
+            throw unsupported("UDF reading requires revision 1.02, a single physical partition with 2048-byte blocks and a positive read limit.")
+        }
+        let partitionEnd = (UInt64(volume.partition.startSector) + UInt64(volume.partition.blockCount)) * UInt64(blockSize)
+        guard partitionEnd <= byteCount else {
+            throw ISOFilesystemFailure(.incomplete, "The UDF partition extends beyond the image.")
+        }
+        return MetadataReads(reader: reader, byteCount: byteCount, limits: limits, cancellation: cancellation)
+    }
+
+    /// Reads up to the configured read limit and at most 64 KiB of a regular file.
+    func readFileRange(_ entry: UDFFilesystemEntry, offset: UInt64, length: Int,
+                       cancellation: InspectionCancellationToken) -> ISOFilesystemReadResult<Data> {
+        do {
+            var reads = try makeReads(cancellation)
+            guard entry.type == .regularFile else { throw unsupported("Only regular UDF files support range reads.") }
+            guard length >= 0, length <= min(limits.maximumReadBytes, 64 * 1024) else {
+                throw unsupported("The requested UDF range exceeds the configured read limit.")
+            }
+            guard offset <= entry.logicalSize, UInt64(length) <= entry.logicalSize - offset else {
+                throw malformed("The requested UDF range exceeds the logical file size.")
+            }
+            try validatePhysicalExtent(entry.icb)
+            guard entry.icb.byteLength == UInt32(blockSize) else { throw malformed("Invalid UDF file ICB length.") }
+            let data = try readValidatedRange(entry, offset: offset, length: length, reads: &reads)
+            try UDFDescriptorParser.checkCancellation(cancellation)
+            return .success(data)
+        } catch UDFDescriptorParser.Stop.metadataBudget {
+            return .failure(.unsupported, "The UDF file metadata budget was exceeded.")
+        } catch let failure as ISOFilesystemFailure {
+            return .failure(failure.status, failure.message)
+        } catch {
+            return .failure(.ioFailure, error.localizedDescription)
+        }
+    }
+
+    private func readValidatedRange(_ entry: UDFFilesystemEntry, offset: UInt64, length: Int,
+                                    reads: inout MetadataReads) throws -> Data {
+        let extents: [UDFAllocationExtent]
+        switch entry.allocation {
+        case let .embedded(start, count):
+            let minimum = entry.icb.byteOffset + 176
+            let end = entry.icb.byteOffset + UInt64(entry.icb.byteLength)
+            guard start >= minimum, start <= end, (start - minimum).isMultiple(of: 4),
+                  UInt64(count) == entry.logicalSize, UInt64(count) <= end - start else {
+                throw malformed("Invalid UDF embedded file allocation.")
+            }
+            // Confirm that the supplied offset and length describe the actual embedded data field.
+            let file = try readFileEntry(entry.icb, reads: &reads)
+            guard file.type == .regularFile, file.allocation == entry.allocation else {
+                throw malformed("The supplied UDF embedded allocation disagrees with its File Entry.")
+            }
+            return Data(file.embedded[Int(offset)..<(Int(offset) + length)])
+        case let .recorded(recorded):
+            guard recorded.count <= limits.maximumExtentCount else { throw unsupported("The UDF extent limit was exceeded.") }
+            extents = recorded.map(UDFAllocationExtent.recorded)
+        case let .extents(ordered):
+            extents = ordered
+        }
+        try validateAllocation(extents, size: entry.logicalSize, cancellation: reads.cancellation)
+        var output = Data()
+        output.reserveCapacity(length)
+        var skip = offset
+        var remaining = length
+        for extent in extents where remaining > 0 {
+            try UDFDescriptorParser.checkCancellation(reads.cancellation)
+            let count = UInt64(extent.byteLength)
+            if skip >= count {
+                skip -= count
+                continue
+            }
+            let take = Int(min(UInt64(remaining), count - skip))
+            if case let .recorded(physical) = extent {
+                let bytes = try reads.read(offset: physical.byteOffset + skip, length: take, chargeMetadata: false)
+                output.append(contentsOf: bytes)
+            } else {
+                output.append(contentsOf: repeatElement(UInt8(0), count: take))
+            }
+            remaining -= take
+            skip = 0
+        }
+        guard remaining == 0 else { throw malformed("The UDF extents do not cover the requested range.") }
+        return output
     }
 
     private struct FileEntry {
@@ -136,39 +217,122 @@ struct UDFFilesystemReader {
             guard size == adLength else { throw malformed("The UDF embedded data length disagrees with the file size.") }
             let allocation = UDFFileAllocation.embedded(byteOffset: icb.byteOffset + UInt64(start),
                                                         byteLength: bytes.u32(172))
-            let embedded = type == .directory ? Array(bytes[start..<Int(end)]) : []
+            let embedded = Array(bytes[start..<Int(end)])
             return FileEntry(type: type, size: size, allocation: allocation, embedded: embedded)
         }
         guard layout == 0 || layout == 1 else { throw unsupported("Unsupported UDF allocation descriptor layout.") }
-        let strideLength = layout == 0 ? 8 : 16
-        guard Int(adLength).isMultiple(of: strideLength) else {
-            throw malformed("Misaligned UDF allocation descriptor table.")
+        let extents = try readAllocationTable(bytes[start..<Int(end)], long: layout == 1, icb: icb, reads: &reads)
+        let recorded = extents.compactMap { extent -> UDFRecordedExtent? in
+            if case let .recorded(physical) = extent { return physical }
+            return nil
         }
-        guard Int(adLength) / strideLength <= limits.maximumExtentCount else {
-            throw unsupported("The UDF extent limit was exceeded.")
+        if type == .directory, recorded.count != extents.count {
+            throw unsupported("UDF directories with unrecorded extents are unsupported.")
         }
-        var extents: [UDFRecordedExtent] = []
-        var allocated: UInt64 = 0
-        for offset in stride(from: start, to: Int(end), by: strideLength) {
-            let length = bytes.u32(offset)
-            let isFinal = offset + strideLength == Int(end)
-            if length == 0, isFinal, bytes[offset..<(offset + strideLength)].allSatisfy({ $0 == 0 }) {
-                break // A zero-length descriptor specifies no extent.
+        try validateAllocation(extents, size: size, cancellation: reads.cancellation)
+        let allocation: UDFFileAllocation = recorded.count == extents.count ? .recorded(recorded) : .extents(extents)
+        return FileEntry(type: type, size: size, allocation: allocation, embedded: [])
+    }
+
+    private func readAllocationTable(_ initial: ArraySlice<UInt8>, long: Bool, icb: UDFRecordedExtent,
+                                     reads: inout MetadataReads) throws -> [UDFAllocationExtent] {
+        let width = long ? 16 : 8
+        var table = Bytes(storage: Array(initial))
+        var seen: Set<UInt32> = [icb.logicalBlockAddress]
+        var descriptorCount = 0
+        var extents: [UDFAllocationExtent] = []
+        while true {
+            let end = table.storage.count
+            guard end.isMultiple(of: width) else { throw malformed("Misaligned UDF allocation descriptor table.") }
+            var continuation: UDFRecordedExtent?
+            for offset in stride(from: 0, to: end, by: width) {
+                try UDFDescriptorParser.checkCancellation(reads.cancellation)
+                let field = table.u32(offset)
+                let length = field & 0x3fff_ffff
+                let block = table.u32(offset + 4)
+                let reference = long ? table.u16(offset + 8) : icb.partitionReferenceIndex
+                if length == 0 {
+                    guard table[offset..<end].allSatisfy({ $0 == 0 }) else {
+                        throw malformed("Invalid UDF zero-length allocation descriptor.")
+                    }
+                    break
+                }
+                guard descriptorCount < limits.maximumExtentCount else {
+                    throw unsupported("The UDF extent limit was exceeded.")
+                }
+                descriptorCount += 1
+                guard reference == 0 else { throw malformed("Invalid UDF allocation partition reference.") }
+                switch field >> 30 {
+                case 0:
+                    extents.append(.recorded(try recordedExtent(length: length, block: block, reference: reference)))
+                case 1:
+                    extents.append(.allocatedButUnrecorded(try recordedExtent(length: length, block: block, reference: reference)))
+                case 2:
+                    extents.append(.unallocated(byteLength: length))
+                default:
+                    guard length == UInt32(blockSize), table[(offset + width)..<end].allSatisfy({ $0 == 0 }) else {
+                        throw malformed("Invalid UDF continuation extent size or placement.")
+                    }
+                    continuation = try recordedExtent(length: length, block: block, reference: reference)
+                }
+                if continuation != nil { break }
             }
-            guard length >> 30 == 0 else {
-                throw unsupported("UDF unrecorded, sparse and continuation extents are unsupported.")
+            guard let continuation else { return extents }
+            guard !seen.contains(continuation.logicalBlockAddress) else { throw malformed("UDF allocation continuation cycle.") }
+            guard seen.count - 1 < limits.maximumUDFAllocationContinuationDepth else {
+                throw unsupported("The UDF allocation continuation depth limit was exceeded.")
             }
-            guard isFinal || length.isMultiple(of: UInt32(blockSize)) else {
+            seen.insert(continuation.logicalBlockAddress)
+            table = try readContinuation(continuation, reads: &reads)
+        }
+    }
+
+    private func readContinuation(_ extent: UDFRecordedExtent, reads: inout MetadataReads) throws -> Bytes {
+        let bytes = Bytes(storage: try reads.read(offset: extent.byteOffset, length: Int(extent.byteLength)))
+        try UDFDescriptorParser.validateTag(bytes, location: UInt64(extent.logicalBlockAddress), context: "allocation extent")
+        guard bytes.u16(0) == 258 else { throw malformed("Expected a UDF Allocation Extent Descriptor.") }
+        // UDF 1.02 §2.3.11 requires a zero Previous Allocation Extent Location.
+        let length = UInt64(bytes.u32(20))
+        guard bytes.u32(16) == 0, length > 0, length <= UInt64(extent.byteLength) - 24 else {
+            throw malformed("Invalid UDF Allocation Extent Descriptor fields or length.")
+        }
+        // UDF 1.02 lists the AED as 24 bytes (§5.1). ECMA-167 4/12 places
+        // the allocation descriptors after that header, outside its CRC.
+        try validateCRC(bytes, length: 24)
+        let end = 24 + Int(length)
+        return Bytes(storage: Array(bytes[24..<end]))
+    }
+
+    private func validateAllocation(_ extents: [UDFAllocationExtent], size: UInt64,
+                                    cancellation: InspectionCancellationToken) throws {
+        guard extents.count <= limits.maximumExtentCount else { throw unsupported("The UDF extent limit was exceeded.") }
+        var remaining = size
+        for extent in extents {
+            try UDFDescriptorParser.checkCancellation(cancellation)
+            let length = extent.byteLength
+            guard length > 0, length <= 0x3fff_f800 else { throw malformed("Invalid UDF allocation extent length.") }
+            switch extent {
+            case let .recorded(physical), let .allocatedButUnrecorded(physical):
+                try validatePhysicalExtent(physical)
+            case .unallocated: break
+            }
+            // ECMA-167 4/12.1 permits a preallocated, unrecorded tail after the file body.
+            if remaining == 0, case .allocatedButUnrecorded = extent, length.isMultiple(of: UInt32(blockSize)) {
+                continue
+            }
+            guard UInt64(length) <= remaining else { throw malformed("The UDF allocation lengths disagree with the file size.") }
+            remaining -= UInt64(length)
+            guard remaining == 0 || length.isMultiple(of: UInt32(blockSize)) else {
                 throw malformed("A non-final UDF allocation extent is not block aligned.")
             }
-            let reference = layout == 0 ? icb.partitionReferenceIndex : bytes.u16(offset + 8)
-            let extent = try recordedExtent(length: length, block: bytes.u32(offset + 4), reference: reference)
-            allocated += UInt64(extent.byteLength)
-            extents.append(extent)
         }
-        // At most one block of descriptors, each with a 30-bit length, fits in a File Entry.
-        guard allocated == size else { throw malformed("The UDF allocation lengths disagree with the file size.") }
-        return FileEntry(type: type, size: size, allocation: .recorded(extents), embedded: [])
+        guard remaining == 0 else { throw malformed("The UDF allocation lengths disagree with the file size.") }
+    }
+
+    private func validatePhysicalExtent(_ extent: UDFRecordedExtent) throws {
+        let expected = try recordedExtent(length: extent.byteLength, block: extent.logicalBlockAddress,
+                                          reference: extent.partitionReferenceIndex)
+        guard extent == expected else { throw malformed("The supplied UDF allocation byte offset is inconsistent.") }
     }
 
     private struct Identifier {
@@ -198,6 +362,8 @@ struct UDFFilesystemReader {
             }
         case let .embedded(offset, _):
             embeddedOffset = Int(offset - directory.icb.byteOffset)
+        case .extents:
+            throw unsupported("UDF directories with unrecorded extents are unsupported.")
         }
         var cursor = 0
         var segment = 0

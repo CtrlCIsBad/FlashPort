@@ -618,14 +618,16 @@ struct UDFDescriptorParser {
             self.cancellation = cancellation
         }
 
-        mutating func read(offset: UInt64, length: Int) throws -> [UInt8] {
+        mutating func read(offset: UInt64, length: Int, chargeMetadata: Bool = true) throws -> [UInt8] {
             try UDFDescriptorParser.checkCancellation(cancellation)
             guard let bytes = UInt64(exactly: length), offset <= byteCount, bytes <= byteCount - offset else {
                 throw ISOFilesystemFailure(.incomplete, "A UDF metadata read exceeds the image bounds.")
             }
-            let (reserved, overflow) = metadataBytes.addingReportingOverflow(bytes)
-            guard !overflow, reserved <= limits.maximumMetadataBytes else { throw Stop.metadataBudget }
-            metadataBytes = reserved
+            if chargeMetadata {
+                let (reserved, overflow) = metadataBytes.addingReportingOverflow(bytes)
+                guard !overflow, reserved <= limits.maximumMetadataBytes else { throw Stop.metadataBudget }
+                metadataBytes = reserved
+            }
             let limit = min(limits.maximumReadBytes, 64 * 1024)
             var result: [UInt8] = []
             result.reserveCapacity(length)

@@ -51,6 +51,20 @@ enum UDFEntryType: Equatable, Sendable {
 enum UDFFileAllocation: Equatable, Sendable {
     case embedded(byteOffset: UInt64, byteLength: UInt32)
     case recorded([UDFRecordedExtent])
+    case extents([UDFAllocationExtent])
+}
+
+enum UDFAllocationExtent: Equatable, Sendable {
+    case recorded(UDFRecordedExtent)
+    case allocatedButUnrecorded(UDFRecordedExtent)
+    case unallocated(byteLength: UInt32)
+
+    var byteLength: UInt32 {
+        switch self {
+        case let .recorded(extent), let .allocatedButUnrecorded(extent): return extent.byteLength
+        case let .unallocated(length): return length
+        }
+    }
 }
 
 struct UDFFilesystemEntry: Equatable, Sendable {
