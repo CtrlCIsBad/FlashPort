@@ -47,7 +47,7 @@ enum ElToritoCatalogParser {
             var cursor = 64
             var sawSection = false
             var sawFinalSection = false
-            while true {
+            catalogLoop: while true {
                 try check(cancellation)
                 let item = try readEntry(at: cursor)
                 if item.allSatisfy({ $0 == 0 }) {
@@ -79,7 +79,7 @@ enum ElToritoCatalogParser {
                                         totalByteCount: totalByteCount, to: &entries)
                         cursor += 32
                     }
-                    if item[0] == 0x91 { break }
+                    if item[0] == 0x91 { break catalogLoop }
                 case 0x44:
                     throw ISOFilesystemFailure(.unsupported, "El Torito section extensions are unsupported.")
                 default:
@@ -111,7 +111,7 @@ enum ElToritoCatalogParser {
         if !initial {
             let criteria = b[12]
             guard criteria == 0 || criteria == 1 else { throw ISOFilesystemFailure(.unsupported, "El Torito selection criteria type is unsupported.") }
-            
+
         }
         let media = b[1] & 0x0f
         let lba = u32(b, 8), count = u16(b, 6)
@@ -129,7 +129,7 @@ enum ElToritoCatalogParser {
                 if count > 0 { guard !loadOverflow, !endOverflow, end <= totalByteCount else { throw ISOFilesystemFailure(.malformed, "El Torito initial load range is outside image bounds.") } }
             }
         }
-        
+
         let p: ElToritoPlatform
         switch platform { case 0: p = .x86; case 1: p = .powerPC; case 2: p = .mac; case 0xef: p = .efi; default: p = .unknown(platform) }
         let emulation: ElToritoEmulation
