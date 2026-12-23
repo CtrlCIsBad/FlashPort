@@ -69,6 +69,23 @@ final class CompatibilityEngineTests: XCTestCase {
         XCTAssertTrue(plan.findings.contains { $0.id == "os-unknown" })
     }
 
+    func testIncompleteBootAndOSAnalyzerStatusesPropagateIntoCompatibilityPlan() {
+        let unknown = OSIdentificationResult(family: .unknown, distribution: .unknown, version: nil,
+            confidence: .low, supportingEvidence: [], conflictingEvidence: [], isComplete: true, issues: [])
+        let plan = CompatibilityEngine.evaluate(.init(
+            source: source([.init(path: "EFI/BOOT/BOOTX64.EFI", kind: .regularFile, logicalSize: 10)]),
+            elTorito: opticalBIOS, efiCandidates: [efiCandidate()], efiDiscoveryStatus: .success,
+            bootConfiguration: emptyBoot, osIdentification: unknown,
+            bootConfigurationStatus: .ioFailure, osIdentificationStatus: .incomplete,
+            destination: destination(root: true)))
+
+        XCTAssertFalse(plan.isComplete)
+        XCTAssertEqual(plan.outcome, .unverified)
+        XCTAssertTrue(plan.findings.contains { $0.id.hasPrefix("boot-config-status-") })
+        XCTAssertTrue(plan.findings.contains { $0.id.hasPrefix("os-identification-status-") })
+        XCTAssertTrue(plan.findings.contains { $0.id == "os-unknown" }, "A successfully returned unknown OS remains generic evidence.")
+    }
+
     func testOpticalEvidenceDoesNotEstablishUSBCompatibility() {
         let plan = CompatibilityEngine.evaluate(.init(source: source([]), elTorito: opticalBIOS,
             bootConfiguration: emptyBoot, destination: destination()))
@@ -108,6 +125,17 @@ final class CompatibilityEngineTests: XCTestCase {
             destination: destination(capacity: 5_000_000_000, root: true)))
         XCTAssertTrue(plan.requiredActions.contains { $0.kind == .handleOversizedFile && $0.description.contains("splitting") })
         XCTAssertTrue(plan.findings.contains { $0.kind == .fileSizeLimit })
+    }
+
+    func testEffectiveDestinationFileLimitRetainsReportedAndDerivedProvenance() {
+        let metadata = DestinationVolumeMetadata(filesystemType: "FAT32", reportedMaximumFileSize: 5_000_000_000)
+        XCTAssertEqual(metadata.filesystemKind, .fat32)
+        XCTAssertEqual(metadata.effectiveMaximumFileSize, 4_294_967_295)
+        XCTAssertEqual(metadata.effectiveMaximumFileSizeProvenance, .reportedAndDerived)
+
+        let reportedOnly = DestinationVolumeMetadata(filesystemType: "exFAT", reportedMaximumFileSize: 9_000_000_000)
+        XCTAssertEqual(reportedOnly.effectiveMaximumFileSize, 9_000_000_000)
+        XCTAssertEqual(reportedOnly.effectiveMaximumFileSizeProvenance, .reported)
     }
 
     func testReadOnlyUnknownCapacityAndUnknownFilesystemRequireAction() {

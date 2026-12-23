@@ -112,6 +112,59 @@ struct CompatibilitySourceInventory: Equatable, Sendable {
     }
 }
 
+/// Immutable analysis products captured while the caller-owned coordinated reader is valid.
+/// No filesystem reader or source URL is retained here, so destination changes can be planned
+/// again without reopening or hashing the ISO.
+struct ISOCompatibilitySourceAnalysis: Equatable, Sendable {
+    let inventory: CompatibilitySourceInventory
+    let isoEnumerationStatus: ISOFilesystemReadStatus
+    /// Nil means UDF filesystem enumeration was intentionally skipped after a complete ISO view.
+    let udfEnumerationStatus: ISOFilesystemReadStatus?
+    let diagnostics: [String]
+    let volumeIdentifier: String?
+    let elTorito: ElToritoAnalysis
+    let efiCandidates: [EFIBootCandidate]
+    let efiDiscoveryStatus: ISOFilesystemReadStatus
+    let bootConfigurationStatus: ISOFilesystemReadStatus
+    let osIdentificationStatus: ISOFilesystemReadStatus
+    let bootConfiguration: BootConfigurationAnalysis?
+    let osIdentification: OSIdentificationResult?
+
+    func compatibilityPlan(for destination: DestinationVolumeMetadata,
+                           cancellation: InspectionCancellationToken = InspectionCancellationToken()) -> CompatibilityPlan {
+        CompatibilityEngine.evaluate(.init(source: inventory, elTorito: elTorito,
+            efiCandidates: efiCandidates, efiDiscoveryStatus: efiDiscoveryStatus,
+            bootConfiguration: bootConfiguration, osIdentification: osIdentification,
+            bootConfigurationStatus: bootConfigurationStatus, osIdentificationStatus: osIdentificationStatus,
+            destination: destination), cancellation: cancellation)
+    }
+
+    func gentooPlan(genericPlan: CompatibilityPlan, destination: DestinationVolumeMetadata,
+                    cancellation: InspectionCancellationToken = InspectionCancellationToken()) -> GentooCompatibilityPlan {
+        GentooCompatibilityProfile.evaluate(genericPlan: genericPlan, osIdentification: osIdentification,
+            bootConfiguration: bootConfiguration, destination: destination, cancellation: cancellation)
+    }
+}
+
+struct CompatibilityPlanPair: Equatable, Sendable {
+    let generic: CompatibilityPlan
+    let gentoo: GentooCompatibilityPlan
+}
+
+protocol CompatibilityPlanning: Sendable {
+    func calculate(source: ISOCompatibilitySourceAnalysis, destination: DestinationVolumeMetadata,
+                   cancellation: InspectionCancellationToken) -> CompatibilityPlanPair
+}
+
+struct SystemCompatibilityPlanner: CompatibilityPlanning {
+    func calculate(source: ISOCompatibilitySourceAnalysis, destination: DestinationVolumeMetadata,
+                   cancellation: InspectionCancellationToken) -> CompatibilityPlanPair {
+        let generic = source.compatibilityPlan(for: destination, cancellation: cancellation)
+        let gentoo = source.gentooPlan(genericPlan: generic, destination: destination, cancellation: cancellation)
+        return CompatibilityPlanPair(generic: generic, gentoo: gentoo)
+    }
+}
+
 enum CompatibilityBootEvidence: Equatable, Sendable {
     case opticalBIOS(platform: ElToritoPlatform, bootableFlagSet: Bool)
     case opticalOtherPlatform(platform: ElToritoPlatform, bootableFlagSet: Bool)
@@ -128,18 +181,25 @@ struct CompatibilityRequest: Sendable {
     let efiCandidates: [EFIBootCandidate]
     let bootConfiguration: BootConfigurationAnalysis?
     let osIdentification: OSIdentificationResult?
+    let bootConfigurationStatus: ISOFilesystemReadStatus?
+    let osIdentificationStatus: ISOFilesystemReadStatus?
     let destination: DestinationVolumeMetadata
 
     init(source: CompatibilitySourceInventory, elTorito: ElToritoAnalysis? = nil,
          efiCandidates: [EFIBootCandidate] = [], efiDiscoveryStatus: ISOFilesystemReadStatus? = nil,
          bootConfiguration: BootConfigurationAnalysis? = nil,
-         osIdentification: OSIdentificationResult? = nil, destination: DestinationVolumeMetadata) {
+         osIdentification: OSIdentificationResult? = nil,
+         bootConfigurationStatus: ISOFilesystemReadStatus? = nil,
+         osIdentificationStatus: ISOFilesystemReadStatus? = nil,
+         destination: DestinationVolumeMetadata) {
         self.source = source
         self.elTorito = elTorito
         self.efiDiscoveryStatus = efiDiscoveryStatus ?? (efiCandidates.isEmpty ? nil : .success)
         self.efiCandidates = efiCandidates
         self.bootConfiguration = bootConfiguration
         self.osIdentification = osIdentification
+        self.bootConfigurationStatus = bootConfigurationStatus
+        self.osIdentificationStatus = osIdentificationStatus
         self.destination = destination
     }
 }
@@ -167,17 +227,28 @@ enum GentooCompatibilityOutcome: String, Equatable, Sendable {
 
 enum GentooLabelDependencyKind: String, Equatable, Sendable { case grubSearchLabel, kernelLiveCDLabel }
 
+enum GentooDestinationLabelProvenance: String, Equatable, Sendable {
+    case independentlyVerified
+    case userConfirmed
+}
+
 struct GentooCorrectionProposal: Equatable, Sendable, Identifiable {
     let id: String
     let path: String
     let lineNumber: Int
     let dependencyKind: GentooLabelDependencyKind
     let currentLabel: String
-    let verifiedDestinationLabel: String
+    let targetDestinationLabel: String
+    let destinationLabelProvenance: GentooDestinationLabelProvenance
     /// The exact recognized token from the source expression, not a global replacement string.
     let recognizedExpression: String
     /// A targeted token proposal; all surrounding arguments and line content are preserved.
     let proposedExpression: String
+
+    /// A user-confirmed label is never exposed through this verified-only accessor.
+    var verifiedDestinationLabel: String? {
+        destinationLabelProvenance == .independentlyVerified ? targetDestinationLabel : nil
+    }
 }
 
 struct GentooCompatibilityPlan: Equatable, Sendable {

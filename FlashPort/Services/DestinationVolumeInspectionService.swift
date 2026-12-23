@@ -87,7 +87,12 @@ struct SystemDestinationVolumeResourceReader: DestinationVolumeResourceReading {
 }
 
 /// Reads metadata under the same security-scope and coordinated-read lifetime as destination validation.
-struct DestinationVolumeInspectionService: Sendable {
+protocol DestinationVolumeInspecting: Sendable {
+    func inspect(_ destination: SelectedDestination,
+                 cancellation: InspectionCancellationToken) throws -> DestinationVolumeMetadata
+}
+
+struct DestinationVolumeInspectionService: DestinationVolumeInspecting, Sendable {
     private let securityAccess: SecurityScopedAccessing
     private let fileAccessor: CoordinatedFileAccessing
     private let coordinatorFactory: @Sendable () -> ISOFileCoordinating

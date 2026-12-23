@@ -18,6 +18,12 @@ enum DestinationProviderStatus: Equatable, Sendable {
     case unavailable
 }
 
+enum DestinationMaximumFileSizeProvenance: String, Equatable, Sendable {
+    case reported
+    case derived
+    case reportedAndDerived
+}
+
 /// Foundation-reported properties for the volume associated with the selected destination URL.
 /// For provider-backed URLs these may describe provider backing storage. They do not prove an
 /// external-device identity, and names are not treated as boot-visible filesystem labels.
@@ -41,8 +47,24 @@ struct DestinationVolumeMetadata: Equatable, Sendable {
     let providerStatus: DestinationProviderStatus
     /// No value is inferred from a folder name, display name, or opaque volume identifier.
     let verifiedBootVisibleLabel: String?
+    /// A label explicitly asserted by the user. It is never treated as filesystem-verified.
+    let userConfirmedBootVisibleLabel: String?
     let unavailableProperties: [String]
     let propertyFailures: [String]
+
+    /// The tightest known constraint; the ISO size limit is never substituted for it.
+    var effectiveMaximumFileSize: UInt64? {
+        [reportedMaximumFileSize, derivedMaximumFileSize].compactMap { $0 }.min()
+    }
+
+    var effectiveMaximumFileSizeProvenance: DestinationMaximumFileSizeProvenance? {
+        switch (reportedMaximumFileSize, derivedMaximumFileSize) {
+        case (.some, .some): return .reportedAndDerived
+        case (.some, .none): return .reported
+        case (.none, .some): return .derived
+        case (.none, .none): return nil
+        }
+    }
 
     /// `verifiedBootVisibleLabel` must come from an independent filesystem-label verification,
     /// never from either reported volume name or the selected folder name.
@@ -63,6 +85,7 @@ struct DestinationVolumeMetadata: Equatable, Sendable {
         supportsSymbolicLinks: Bool? = nil,
         providerStatus: DestinationProviderStatus = .unavailable,
         verifiedBootVisibleLabel: String? = nil,
+        userConfirmedBootVisibleLabel: String? = nil,
         unavailableProperties: [String] = [],
         propertyFailures: [String] = []
     ) {
@@ -84,8 +107,20 @@ struct DestinationVolumeMetadata: Equatable, Sendable {
         self.supportsSymbolicLinks = supportsSymbolicLinks
         self.providerStatus = providerStatus
         self.verifiedBootVisibleLabel = verifiedBootVisibleLabel?.isEmpty == false ? verifiedBootVisibleLabel : nil
+        self.userConfirmedBootVisibleLabel = userConfirmedBootVisibleLabel?.isEmpty == false ? userConfirmedBootVisibleLabel : nil
         self.unavailableProperties = unavailableProperties
         self.propertyFailures = propertyFailures
+    }
+
+    func confirmingBootVisibleLabel(_ label: String?) -> DestinationVolumeMetadata {
+        DestinationVolumeMetadata(filesystemType: filesystemType, formatDescription: formatDescription,
+            volumeName: volumeName, localizedName: localizedName, availableCapacity: availableCapacity,
+            totalCapacity: totalCapacity, reportedMaximumFileSize: reportedMaximumFileSize,
+            isReadOnly: isReadOnly, isInternal: isInternal, isRemovable: isRemovable, isLocal: isLocal,
+            isVolumeRoot: isVolumeRoot, supportsCaseSensitiveNames: supportsCaseSensitiveNames,
+            supportsSymbolicLinks: supportsSymbolicLinks, providerStatus: providerStatus,
+            verifiedBootVisibleLabel: verifiedBootVisibleLabel, userConfirmedBootVisibleLabel: label,
+            unavailableProperties: unavailableProperties, propertyFailures: propertyFailures)
     }
 
     private static func classify(filesystemType: String?, description: String?) -> DestinationFilesystemKind {

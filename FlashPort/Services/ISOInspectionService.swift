@@ -595,10 +595,13 @@ struct SystemISOInspectionService: ISOInspecting {
                     reader: reader,
                     filename: metadata.filename,
                     providerLabel: metadata.providerLabel,
-                    cancellation: cancellation
-                ) { bytesRead, totalBytes in
-                    onStageChange(.inspecting(bytesRead: bytesRead, totalBytes: totalBytes))
-                }
+                    cancellation: cancellation,
+                    onProgress: { bytesRead, totalBytes in
+                        onStageChange(.inspecting(bytesRead: bytesRead, totalBytes: totalBytes))
+                    },
+                    onAnalysisStarted: {
+                        onStageChange(.analyzing)
+                    })
             } catch {
                 let mapped = FlashPortError.mapSystemError(error, operation: "inspection")
                 report = ISOInspectionReport(

@@ -37,6 +37,7 @@ final class StreamingISOInspectorTests: XCTestCase {
 
         private var offset: UInt64 = 0
         private var chunksRead = 0
+        private(set) var sliceReadOffsets: [UInt64] = []
         private(set) var isClosed = false
 
         init(
@@ -104,6 +105,7 @@ final class StreamingISOInspectorTests: XCTestCase {
         }
 
         func readSlice(at sliceOffset: UInt64, length: Int) throws -> Data? {
+            sliceReadOffsets.append(sliceOffset)
             guard let customData, sliceOffset + UInt64(length) <= UInt64(customData.count) else {
                 return nil
             }
@@ -302,6 +304,34 @@ final class StreamingISOInspectorTests: XCTestCase {
         )
         XCTAssertEqual(report.bytesRead, 3)
         XCTAssertEqual(progressEvents.events.map(\.bytesRead), [0, 1, 2, 3])
+        XCTAssertTrue(reader.isClosed)
+    }
+
+    func testEndToEndSourceAnalysisSelectsISOViewAndIgnoresMalformedUnrelatedMBRForFilesystemReading() throws {
+        var image = makeCompatibilityISOFixture()
+        // A malformed MBR finding is independent of the valid ISO 9660 descriptor sequence.
+        image[510] = 0x55
+        image[511] = 0xAA
+        image[446] = 0x42
+        image[450] = 0x83
+        writeUInt32LE(1, into: &image, at: 454)
+        writeUInt32LE(10, into: &image, at: 458)
+
+        let reader = MockChunkReader(data: image)
+        let report = StreamingISOInspector.inspect(reader: reader, filename: "integration.iso",
+            providerLabel: nil, cancellation: InspectionCancellationToken())
+
+        XCTAssertEqual(report.outcome, .completed)
+        XCTAssertNotNil(report.sha256Hex)
+        XCTAssertEqual(report.structuralReport?.findings.first { $0.kind == .mbr }?.status, .malformedOrTruncated)
+        let source = try XCTUnwrap(report.compatibilitySourceAnalysis)
+        XCTAssertEqual(source.inventory.enumerationStatus, .success)
+        XCTAssertEqual(source.inventory.filesystem, .iso9660(view: .primary))
+        XCTAssertEqual(source.isoEnumerationStatus, .success)
+        XCTAssertNil(source.udfEnumerationStatus, "UDF enumeration is skipped after selecting the complete ISO view.")
+        XCTAssertFalse(reader.sliceReadOffsets.contains(UInt64(256 * 2048)), "The UDF anchor must not be read after ISO selection.")
+        XCTAssertTrue(source.efiCandidates.isEmpty)
+        XCTAssertEqual(source.osIdentification?.distribution, .unknown)
         XCTAssertTrue(reader.isClosed)
     }
 
@@ -1447,6 +1477,63 @@ final class StreamingISOInspectorTests: XCTestCase {
     private func writeUInt16LE(_ value: UInt16, into data: inout Data, at offset: Int) {
         data[offset] = UInt8(value & 0xFF)
         data[offset + 1] = UInt8((value >> 8) & 0xFF)
+    }
+
+    private func makeCompatibilityISOFixture() -> Data {
+        let block = 2048
+        let volumeSectors = 300
+        var data = Data(count: volumeSectors * block)
+        let pvd = 16 * block
+        data[pvd] = 1
+        data.replaceSubrange((pvd + 1)..<(pvd + 6), with: Data("CD001".utf8))
+        data[pvd + 6] = 1
+        var identifier = Data(repeating: 0x20, count: 32)
+        identifier.replaceSubrange(0..<8, with: Data("INTEGISO".utf8))
+        data.replaceSubrange((pvd + 40)..<(pvd + 72), with: identifier)
+        writeUInt32LE(UInt32(volumeSectors), into: &data, at: pvd + 80)
+        writeUInt32BE(UInt32(volumeSectors), into: &data, at: pvd + 84)
+        writeUInt16LE(1, into: &data, at: pvd + 120)
+        writeUInt16BE(1, into: &data, at: pvd + 122)
+        writeUInt16LE(1, into: &data, at: pvd + 124)
+        writeUInt16BE(1, into: &data, at: pvd + 126)
+        writeUInt16LE(2048, into: &data, at: pvd + 128)
+        writeUInt16BE(2048, into: &data, at: pvd + 130)
+        writeUInt32LE(1, into: &data, at: pvd + 132)
+        writeUInt32BE(1, into: &data, at: pvd + 136)
+        data[pvd + 156] = 34
+        writeUInt32LE(20, into: &data, at: pvd + 158)
+        writeUInt32BE(20, into: &data, at: pvd + 162)
+        writeUInt32LE(2048, into: &data, at: pvd + 166)
+        writeUInt32BE(2048, into: &data, at: pvd + 170)
+        data[pvd + 181] = 2
+        writeUInt16LE(1, into: &data, at: pvd + 184)
+        writeUInt16BE(1, into: &data, at: pvd + 186)
+        data[pvd + 188] = 1
+        data[pvd + 189] = 0
+        data[pvd + 881] = 1
+        let terminator = 17 * block
+        data[terminator] = 255
+        data.replaceSubrange((terminator + 1)..<(terminator + 6), with: Data("CD001".utf8))
+        data[terminator + 6] = 1
+        let root = 20 * block
+        data.replaceSubrange(root..<(root + 34), with: makeDirectoryRecord(identifier: 0))
+        data.replaceSubrange((root + 34)..<(root + 68), with: makeDirectoryRecord(identifier: 1))
+        return data
+    }
+
+    private func makeDirectoryRecord(identifier: UInt8) -> Data {
+        var record = Data(count: 34)
+        record[0] = 34
+        writeUInt32LE(20, into: &record, at: 2)
+        writeUInt32BE(20, into: &record, at: 6)
+        writeUInt32LE(2048, into: &record, at: 10)
+        writeUInt32BE(2048, into: &record, at: 14)
+        record[25] = 2
+        writeUInt16LE(1, into: &record, at: 28)
+        writeUInt16BE(1, into: &record, at: 30)
+        record[32] = 1
+        record[33] = identifier
+        return record
     }
 
     private func writeUInt16BE(_ value: UInt16, into data: inout Data, at offset: Int) {

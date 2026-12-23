@@ -74,7 +74,7 @@ final class GentooCompatibilityProfileTests: XCTestCase {
         XCTAssertEqual(search.path, "boot/grub/grub.cfg")
         XCTAssertEqual(search.lineNumber, 7)
         XCTAssertEqual(search.currentLabel, sourceLabel)
-        XCTAssertEqual(search.verifiedDestinationLabel, "TEST")
+        XCTAssertEqual(search.verifiedDestinationLabel, Optional("TEST"))
         XCTAssertEqual(search.recognizedExpression, "\"\(sourceLabel)\"")
         XCTAssertEqual(search.proposedExpression, "\"TEST\"")
         let kernel = try XCTUnwrap(plan.proposals.first { $0.dependencyKind == .kernelLiveCDLabel })
@@ -84,6 +84,32 @@ final class GentooCompatibilityProfileTests: XCTestCase {
         XCTAssertEqual(boot.dependencies[1].originalExpression,
                        "linux /boot/gentoo root=live:CDLABEL=\(sourceLabel) quiet console=tty0")
         XCTAssertTrue(plan.proposals.allSatisfy { $0.path == "boot/grub/grub.cfg" })
+    }
+
+    func testUserConfirmedLabelProducesConditionalProposalsAndKeepsVerificationAction() {
+        let boot = analysis(labelDependencies())
+        let destination = destination(label: nil).confirmingBootVisibleLabel("TEST")
+        let baseline = genericPlan(boot, destination: destination)
+        let unrelatedAction = CompatibilityRequiredAction(id: "unrelated-capacity-review",
+            kind: .provideCapacityInformation, description: "Review the unrelated capacity requirement.",
+            path: nil, expression: nil)
+        let generic = CompatibilityPlan(outcome: baseline.outcome, requiredStorageBytes: baseline.requiredStorageBytes,
+            findings: baseline.findings, requiredActions: baseline.requiredActions + [unrelatedAction],
+            bootEvidence: baseline.bootEvidence, isComplete: baseline.isComplete,
+            successfulBootGuaranteed: baseline.successfulBootGuaranteed,
+            secureBootTrustValidated: baseline.secureBootTrustValidated)
+        let plan = GentooCompatibilityProfile.evaluate(genericPlan: generic,
+            osIdentification: os(), bootConfiguration: boot, destination: destination)
+
+        XCTAssertEqual(plan.outcome, .correctionProposalsAvailable)
+        XCTAssertEqual(plan.proposals.count, 2)
+        XCTAssertTrue(plan.proposals.allSatisfy { $0.destinationLabelProvenance == .userConfirmed })
+        XCTAssertTrue(plan.proposals.allSatisfy { $0.targetDestinationLabel == "TEST" && $0.verifiedDestinationLabel == nil })
+        XCTAssertTrue(plan.requiredActions.contains { $0.kind == .verifyDestinationLabel })
+        XCTAssertTrue(plan.requiredActions.contains { $0.id == "unrelated-capacity-review" })
+        XCTAssertFalse(plan.isComplete)
+        XCTAssertFalse(plan.successfulBootGuaranteed)
+        XCTAssertNil(destination.verifiedBootVisibleLabel)
     }
 
     func testRequiredGentooLabelFixtureFlowsThroughExistingBootConfigurationAnalyzer() throws {

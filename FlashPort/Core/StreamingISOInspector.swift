@@ -57,7 +57,8 @@ enum StreamingISOInspector {
         providerLabel: String?,
         cancellation: InspectionCancellationToken,
         chunkSize: Int = defaultChunkSize,
-        onProgress: (@Sendable (UInt64, UInt64?) -> Void)? = nil
+        onProgress: (@Sendable (UInt64, UInt64?) -> Void)? = nil,
+        onAnalysisStarted: @Sendable () -> Void = {}
     ) -> ISOInspectionReport {
         defer { reader.close() }
 
@@ -219,6 +220,22 @@ enum StreamingISOInspector {
             )
         }
 
+        onAnalysisStarted()
+        let compatibilitySourceAnalysis = CompatibilityEngine.analyzeSource(
+            reader: reader, structuralReport: structuralReport, totalByteCount: totalBytesRead,
+            cancellation: cancellation)
+
+        if cancellation.isCancelled || compatibilitySourceAnalysis.efiDiscoveryStatus == .cancelled
+            || compatibilitySourceAnalysis.inventory.enumerationStatus == .cancelled
+            || compatibilitySourceAnalysis.elTorito.status == .cancelled
+            || compatibilitySourceAnalysis.bootConfigurationStatus == .cancelled
+            || compatibilitySourceAnalysis.osIdentificationStatus == .cancelled {
+            return incompleteReport(
+                filename: filename, providerLabel: providerLabel, expectedByteCount: expectedBytes,
+                bytesRead: totalBytesRead, outcome: .cancelled,
+                errorDescription: FlashPortError.inspectionCancelled.localizedDescription)
+        }
+
         let digest = hasher.finalize()
         let sha256Hex = digest.map { String(format: "%02x", $0) }.joined()
 
@@ -231,7 +248,8 @@ enum StreamingISOInspector {
             structuralReport: structuralReport,
             outcome: .completed,
             errorDescription: nil,
-            warnings: structuralReport.warnings
+            warnings: structuralReport.warnings,
+            compatibilitySourceAnalysis: compatibilitySourceAnalysis
         )
     }
 

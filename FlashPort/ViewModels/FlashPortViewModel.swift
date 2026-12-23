@@ -17,6 +17,11 @@ private actor ISOSelectionValidationQueue {
     }
 }
 
+private enum DestinationInspectionTaskResult: Sendable {
+    case success(DestinationVolumeMetadata)
+    case failure(String)
+}
+
 @MainActor
 private final class StorageTestStageReporter {
     private let update: @MainActor (StorageTestStage) -> Void
@@ -49,26 +54,48 @@ final class FlashPortViewModel: ObservableObject {
     @Published private(set) var isoStage: ISOInspectionStage = .idle
     @Published private(set) var isoReport: ISOInspectionReport?
     @Published private(set) var isoError: String?
+    @Published private(set) var compatibilitySourceAnalysis: ISOCompatibilitySourceAnalysis?
+    @Published private(set) var compatibilityPlan: CompatibilityPlan?
+    @Published private(set) var gentooCompatibilityPlan: GentooCompatibilityPlan?
+    @Published private(set) var compatibilityPlanning = false
+
+    // Destination metadata is intentionally separate from M0's folder-access proof.
+    @Published private(set) var destinationMetadata: DestinationVolumeMetadata?
+    @Published private(set) var destinationMetadataIsLoading = false
+    @Published private(set) var destinationMetadataError: String?
+    @Published var destinationLabelInput = ""
 
     private let runner: StorageRoundTripRunner
     private let isoInspector: ISOInspecting
     private let isoValidationQueue: ISOSelectionValidationQueue
+    private let destinationInspector: DestinationVolumeInspecting
+    private let compatibilityPlanner: CompatibilityPlanning
     private var isoSelectionGeneration: UInt64 = 0
     private var isoValidationTask: Task<Void, Never>?
     private var isoValidationCancellationToken: InspectionCancellationToken?
     private var isoCancellationToken: InspectionCancellationToken?
     private var isoInspectionTask: Task<Void, Never>?
+    private var destinationInspectionGeneration: UInt64 = 0
+    private var destinationInspectionTask: Task<Void, Never>?
+    private var destinationCancellationToken: InspectionCancellationToken?
+    private var compatibilityPlanningGeneration: UInt64 = 0
+    private var compatibilityPlanningTask: Task<Void, Never>?
+    private var compatibilityPlanningToken: InspectionCancellationToken?
 
     init(
         runner: StorageRoundTripRunner = StorageRoundTripRunner(
             securityAccess: SystemSecurityScopedAccess(),
             fileAccessor: SystemCoordinatedFileAccessor()
         ),
-        isoInspector: ISOInspecting = SystemISOInspectionService()
+        isoInspector: ISOInspecting = SystemISOInspectionService(),
+        destinationInspector: DestinationVolumeInspecting = DestinationVolumeInspectionService(),
+        compatibilityPlanner: CompatibilityPlanning = SystemCompatibilityPlanner()
     ) {
         self.runner = runner
         self.isoInspector = isoInspector
         self.isoValidationQueue = ISOSelectionValidationQueue(inspector: isoInspector)
+        self.destinationInspector = destinationInspector
+        self.compatibilityPlanner = compatibilityPlanner
     }
 
     // MARK: - M0 Actions
@@ -103,9 +130,12 @@ final class FlashPortViewModel: ObservableObject {
             selectedDestination = validated
             stage = .idle
             report = nil
+            resetDestinationInspection()
+            inspectDestinationMetadata(for: validated)
         } catch {
             selectedDestination = nil
             report = nil
+            resetDestinationInspection()
             stage = .failed
             statusError = FlashPortError.mapSystemError(error, operation: "folder selection").localizedDescription
         }
@@ -198,6 +228,9 @@ final class FlashPortViewModel: ObservableObject {
         selectedISOMetadata = nil
         isoError = nil
         isoReport = nil
+        compatibilitySourceAnalysis = nil
+        compatibilityPlan = nil
+        gentooCompatibilityPlan = nil
         isoStage = .validatingSelection
 
         let validationToken = InspectionCancellationToken()
@@ -238,12 +271,46 @@ final class FlashPortViewModel: ObservableObject {
         startISOInspection(for: metadata, generation: isoSelectionGeneration)
     }
 
+    func retryDestinationMetadataInspection() {
+        guard let destination = selectedDestination, !destinationMetadataIsLoading else { return }
+        resetDestinationInspection()
+        inspectDestinationMetadata(for: destination)
+    }
+
+    /// Stores an explicitly user-asserted label separately. It may inform conditional,
+    /// read-only Gentoo proposals but never satisfies independent verification requirements.
+    func confirmDestinationLabelInput() {
+        guard let destinationMetadata else { return }
+        let value = destinationLabelInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        destinationLabelInput = value
+        destinationMetadata = destinationMetadata.confirmingBootVisibleLabel(value.isEmpty ? nil : value)
+        recalculateCompatibility()
+    }
+
+    func cancelCompatibilityPlanning() {
+        compatibilityPlanningGeneration &+= 1
+        compatibilityPlanningToken?.cancel()
+        compatibilityPlanningToken = nil
+        compatibilityPlanningTask?.cancel()
+        compatibilityPlanningTask = nil
+        compatibilityPlanning = false
+        compatibilityPlan = nil
+        gentooCompatibilityPlan = nil
+    }
+
+    func retryCompatibilityPlanning() {
+        recalculateCompatibility()
+    }
+
     func cancelISOInspection() {
         guard isoStage.isRunning else { return }
         resetActiveISOOperations()
         isoStage = .cancelled
         isoError = FlashPortError.inspectionCancelled.localizedDescription
         isoReport = nil
+        compatibilitySourceAnalysis = nil
+        compatibilityPlan = nil
+        gentooCompatibilityPlan = nil
     }
 
     private func resetActiveISOOperations() {
@@ -256,11 +323,15 @@ final class FlashPortViewModel: ObservableObject {
         isoCancellationToken = nil
         isoInspectionTask?.cancel()
         isoInspectionTask = nil
+        cancelCompatibilityPlanning()
     }
 
     private func startISOInspection(for metadata: ISOSelectedFileMetadata, generation: UInt64) {
         isoError = nil
         isoReport = nil
+        compatibilitySourceAnalysis = nil
+        compatibilityPlan = nil
+        gentooCompatibilityPlan = nil
         isoStage = .waitingForProvider
 
         let token = InspectionCancellationToken()
@@ -292,18 +363,103 @@ final class FlashPortViewModel: ObservableObject {
             self.isoCancellationToken = nil
             self.isoInspectionTask = nil
             self.isoReport = result
+            self.compatibilitySourceAnalysis = result.compatibilitySourceAnalysis
 
             switch result.outcome {
             case .completed:
                 self.isoStage = .complete
                 self.isoError = nil
+                self.recalculateCompatibility()
             case .cancelled:
                 self.isoStage = .cancelled
                 self.isoError = result.errorDescription
+                self.compatibilityPlan = nil
+                self.gentooCompatibilityPlan = nil
             case .failed:
                 self.isoStage = .failed
                 self.isoError = result.errorDescription
+                self.compatibilityPlan = nil
+                self.gentooCompatibilityPlan = nil
             }
+        }
+    }
+
+    private func resetDestinationInspection() {
+        destinationInspectionGeneration &+= 1
+        destinationCancellationToken?.cancel()
+        destinationCancellationToken = nil
+        destinationInspectionTask?.cancel()
+        destinationInspectionTask = nil
+        destinationMetadata = nil
+        destinationMetadataIsLoading = false
+        destinationMetadataError = nil
+        destinationLabelInput = ""
+        recalculateCompatibility()
+    }
+
+    private func inspectDestinationMetadata(for destination: SelectedDestination) {
+        let generation = destinationInspectionGeneration
+        let token = InspectionCancellationToken()
+        destinationCancellationToken = token
+        destinationMetadataIsLoading = true
+        let inspector = destinationInspector
+        destinationInspectionTask = Task { [weak self] in
+            let result: DestinationInspectionTaskResult = await Task.detached(priority: .utility) {
+                do {
+                    return .success(try inspector.inspect(destination, cancellation: token))
+                } catch {
+                    return .failure(error.localizedDescription)
+                }
+            }.value
+            guard let self, self.destinationInspectionGeneration == generation,
+                  self.destinationCancellationToken === token, !Task.isCancelled else { return }
+            self.destinationInspectionTask = nil
+            self.destinationCancellationToken = nil
+            self.destinationMetadataIsLoading = false
+            switch result {
+            case .success(let metadata):
+                self.destinationMetadata = metadata
+                self.destinationMetadataError = nil
+                self.recalculateCompatibility()
+            case .failure(let message):
+                self.destinationMetadata = nil
+                self.destinationMetadataError = message
+                self.recalculateCompatibility()
+            }
+        }
+    }
+
+    private func recalculateCompatibility() {
+        compatibilityPlanningGeneration &+= 1
+        compatibilityPlanningToken?.cancel()
+        compatibilityPlanningTask?.cancel()
+        compatibilityPlanningToken = nil
+        compatibilityPlanningTask = nil
+        guard let source = compatibilitySourceAnalysis, let destinationMetadata else {
+            compatibilityPlanning = false
+            compatibilityPlan = nil
+            gentooCompatibilityPlan = nil
+            return
+        }
+        let generation = compatibilityPlanningGeneration
+        let token = InspectionCancellationToken()
+        compatibilityPlanningToken = token
+        let planner = compatibilityPlanner
+        compatibilityPlanning = true
+        compatibilityPlan = nil
+        gentooCompatibilityPlan = nil
+        compatibilityPlanningTask = Task { [weak self] in
+            let destination = destinationMetadata
+            let result = await Task.detached(priority: .userInitiated) {
+                planner.calculate(source: source, destination: destination, cancellation: token)
+            }.value
+            guard let self, self.compatibilityPlanningGeneration == generation,
+                  self.compatibilityPlanningToken === token, !Task.isCancelled else { return }
+            self.compatibilityPlanningTask = nil
+            self.compatibilityPlanningToken = nil
+            self.compatibilityPlanning = false
+            self.compatibilityPlan = result.generic
+            self.gentooCompatibilityPlan = result.gentoo
         }
     }
 }

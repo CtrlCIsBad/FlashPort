@@ -6,13 +6,14 @@ enum ISOInspectionStage: Equatable, Sendable {
     case validatingSelection
     case waitingForProvider
     case inspecting(bytesRead: UInt64, totalBytes: UInt64?)
+    case analyzing
     case complete
     case cancelled
     case failed
 
     var isRunning: Bool {
         switch self {
-        case .validatingSelection, .waitingForProvider, .inspecting:
+        case .validatingSelection, .waitingForProvider, .inspecting, .analyzing:
             return true
         case .idle, .complete, .cancelled, .failed:
             return false
@@ -35,6 +36,8 @@ enum ISOInspectionStage: Equatable, Sendable {
             return "Inspecting and hashing..."
         case .complete:
             return "Inspection complete."
+        case .analyzing:
+            return "Analyzing filesystem and boot configuration evidence..."
         case .cancelled:
             return "Inspection cancelled. No final SHA-256 digest was produced."
         case .failed:
@@ -113,6 +116,19 @@ struct ISOStructuralReport: Equatable, Sendable {
     let inspectedHeaderBytes: Int
     let primaryVolumeDescriptor: ISO9660PrimaryVolumeDescriptor?
     let supplementaryVolumeDescriptors: [ISO9660SupplementaryVolumeDescriptor]
+    let elToritoCatalogLBA: UInt32?
+
+    init(overallStatus: ISOOverallStatus, findings: [ISOStructureFinding], warnings: [String],
+         inspectedHeaderBytes: Int, primaryVolumeDescriptor: ISO9660PrimaryVolumeDescriptor?,
+         supplementaryVolumeDescriptors: [ISO9660SupplementaryVolumeDescriptor], elToritoCatalogLBA: UInt32? = nil) {
+        self.overallStatus = overallStatus
+        self.findings = findings
+        self.warnings = warnings
+        self.inspectedHeaderBytes = inspectedHeaderBytes
+        self.primaryVolumeDescriptor = primaryVolumeDescriptor
+        self.supplementaryVolumeDescriptors = supplementaryVolumeDescriptors
+        self.elToritoCatalogLBA = elToritoCatalogLBA
+    }
 }
 
 enum ISOCloudClassification: Equatable, Sendable {
@@ -148,4 +164,21 @@ struct ISOInspectionReport: Equatable, Sendable {
     let outcome: Outcome
     let errorDescription: String?
     let warnings: [String]
+    let compatibilitySourceAnalysis: ISOCompatibilitySourceAnalysis?
+
+    init(filename: String, providerLabel: String?, expectedByteCount: UInt64?, bytesRead: UInt64,
+         sha256Hex: String?, structuralReport: ISOStructuralReport?, outcome: Outcome,
+         errorDescription: String?, warnings: [String],
+         compatibilitySourceAnalysis: ISOCompatibilitySourceAnalysis? = nil) {
+        self.filename = filename
+        self.providerLabel = providerLabel
+        self.expectedByteCount = expectedByteCount
+        self.bytesRead = bytesRead
+        self.sha256Hex = sha256Hex
+        self.structuralReport = structuralReport
+        self.outcome = outcome
+        self.errorDescription = errorDescription
+        self.warnings = warnings
+        self.compatibilitySourceAnalysis = compatibilitySourceAnalysis
+    }
 }

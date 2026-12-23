@@ -3,6 +3,143 @@ import Foundation
 enum CompatibilityEngine {
     private static let maximumInventoryEntries = 100_000
 
+    /// Builds source-only evidence while the borrowed, coordinated reader remains open.
+    /// ISO view selection is delegated to ISO9660FilesystemReader; UDF is an independent
+    /// fallback view and its entries are never merged with ISO entries.
+    static func analyzeSource(reader: ByteChunkReading, structuralReport: ISOStructuralReport,
+                              totalByteCount: UInt64, cancellation: InspectionCancellationToken) -> ISOCompatibilitySourceAnalysis {
+        var isoEntries: [ISO9660FilesystemEntry] = []
+        var isoReader: ISO9660FilesystemReader?
+        let isoResult: ISOFilesystemReadResult<Int>
+        if structuralReport.primaryVolumeDescriptor != nil,
+           let created = try? ISO9660FilesystemReader(reader: reader, report: structuralReport,
+                                                       totalByteCount: totalByteCount) {
+            isoReader = created
+            isoResult = created.enumerateEntries(cancellation: cancellation) { isoEntries.append($0) }
+        } else {
+            isoResult = .failure(.incomplete, "No validated ISO 9660 primary volume descriptor is available.")
+        }
+
+        var udfEntries: [UDFFilesystemEntry] = []
+        var udfDiscovery: ISOFilesystemReadResult<UDFVolumeDiscovery>?
+        var udfEnumerationStatus: ISOFilesystemReadStatus?
+        var udfReader: UDFFilesystemReader?
+        let selectedIsISO = isoResult.status == .success
+        if !selectedIsISO {
+            let discovery = UDFDescriptorParser(reader: reader, totalByteCount: totalByteCount).parse(cancellation: cancellation)
+            udfDiscovery = discovery
+            udfEnumerationStatus = discovery.status
+            if let volume = discovery.value?.metadata, discovery.status == .success {
+                let created = UDFFilesystemReader(reader: reader, volume: volume, totalByteCount: totalByteCount)
+                udfReader = created
+                let result = created.enumerateEntries(cancellation: cancellation)
+                udfEnumerationStatus = result.status
+                udfEntries = result.value ?? []
+            }
+            if cancellation.isCancelled { udfEnumerationStatus = .cancelled }
+        }
+        let selectedIsUDF = !selectedIsISO && udfEnumerationStatus == .success
+        let inventory: CompatibilitySourceInventory
+        var diagnostics: [String] = []
+        var volumeIdentifier: String?
+        if selectedIsISO {
+            inventory = .iso9660(entries: isoEntries, status: isoResult.status, selection: isoResult.selection)
+            diagnostics.append(contentsOf: isoResult.selection?.diagnostics ?? [])
+            diagnostics.append("UDF filesystem enumeration was skipped because a complete ISO view was selected.")
+        } else if selectedIsUDF {
+            inventory = .udf(entries: udfEntries, status: udfEnumerationStatus ?? .success)
+            diagnostics.append("Selected the independent UDF filesystem view because ISO 9660 enumeration did not complete.")
+            diagnostics.append("ISO 9660 view: \(isoResult.message ?? String(describing: isoResult.status))")
+            diagnostics.append(contentsOf: udfDiscovery?.value?.diagnostics ?? [])
+        } else if structuralReport.primaryVolumeDescriptor != nil {
+            inventory = .iso9660(entries: isoEntries, status: isoResult.status, selection: isoResult.selection)
+            diagnostics.append("ISO 9660 view: \(isoResult.message ?? String(describing: isoResult.status))")
+            diagnostics.append("UDF view: \(udfDiscovery?.message ?? String(describing: udfEnumerationStatus))")
+        } else if udfReader != nil, let volume = udfDiscovery?.value?.metadata {
+            // Keep an incomplete/malformed UDF attempt identified as UDF; do not relabel it
+            // as ISO or silently discard its partially enumerated entries.
+            inventory = .udf(entries: udfEntries, status: udfEnumerationStatus ?? .incomplete)
+            diagnostics.append("UDF filesystem view did not complete: \(udfDiscovery?.message ?? String(describing: udfEnumerationStatus))")
+            diagnostics.append(contentsOf: udfDiscovery?.value?.diagnostics ?? [])
+            volumeIdentifier = volume.volumeIdentifier
+        } else {
+            let attemptedStatus = udfEnumerationStatus ?? udfDiscovery?.status
+            let status: ISOFilesystemReadStatus
+            if cancellation.isCancelled { status = .cancelled }
+            else if attemptedStatus == .malformed { status = .malformed }
+            else if attemptedStatus == .unsupported { status = .unsupported }
+            else { status = .incomplete }
+            inventory = .init(filesystem: .iso9660(view: nil), enumerationStatus: status, entries: [],
+                              isViewDegraded: false, viewDiagnostics: [])
+            diagnostics.append("No supported complete ISO 9660 or UDF filesystem view was selected.")
+            diagnostics.append("ISO 9660 view: \(isoResult.message ?? String(describing: isoResult.status))")
+            diagnostics.append("UDF view: \(udfDiscovery?.message ?? String(describing: udfEnumerationStatus))")
+        }
+
+        let elTorito: ElToritoAnalysis
+        let elToritoFinding = structuralReport.findings.first { $0.kind == .elTorito }
+        if let catalogLBA = structuralReport.elToritoCatalogLBA, elToritoFinding?.status == .recognized {
+            let parsed = ElToritoCatalogParser.parse(catalogLBA: catalogLBA, reader: reader,
+                totalByteCount: totalByteCount, cancellation: cancellation)
+            elTorito = parsed.value ?? ElToritoAnalysis(entries: [], status: parsed.status, message: parsed.message)
+        } else {
+            let status: ISOFilesystemReadStatus
+            switch elToritoFinding?.status {
+            case .recognized, .notDetected: status = .success
+            case .incomplete: status = .incomplete
+            case .malformedOrTruncated: status = .malformed
+            case nil: status = .incomplete
+            }
+            elTorito = ElToritoAnalysis(entries: [], status: status, message: elToritoFinding?.summary)
+        }
+
+        var efiCandidates: [EFIBootCandidate] = []
+        var efiStatus: ISOFilesystemReadStatus = .incomplete
+        var bootConfiguration: BootConfigurationAnalysis?
+        var osIdentification: OSIdentificationResult?
+        var bootConfigurationStatus: ISOFilesystemReadStatus = .incomplete
+        var osIdentificationStatus: ISOFilesystemReadStatus = .incomplete
+        if selectedIsISO, let isoReader {
+            efiStatus = .success
+            let efi = EFIBootloaderInspector.discover(isoEntries: isoEntries, reader: isoReader,
+                elTorito: elTorito, cancellation: cancellation)
+            efiStatus = efi.status
+            efiCandidates = efi.value ?? []
+            let boot = BootConfigurationAnalyzer.analyzeISO(entries: isoEntries, reader: isoReader, cancellation: cancellation)
+            bootConfiguration = boot.value
+            bootConfigurationStatus = boot.status
+            volumeIdentifier = isoEntries.lazy.compactMap { $0.sourceVolume?.volumeIdentifier }.first
+                ?? structuralReport.primaryVolumeDescriptor?.volumeIdentifier
+            let identified = OSIdentificationAnalyzer.analyzeISO(entries: isoEntries, reader: isoReader,
+                volumeIdentifier: volumeIdentifier, bootConfiguration: boot.value, cancellation: cancellation)
+            osIdentification = identified.value
+            osIdentificationStatus = identified.status
+        } else if selectedIsUDF, let udfReader, let volume = udfDiscovery?.value?.metadata {
+            let efi = EFIBootloaderInspector.discover(udfEntries: udfEntries, reader: udfReader,
+                elTorito: elTorito, cancellation: cancellation)
+            efiStatus = efi.status
+            efiCandidates = efi.value ?? []
+            let boot = BootConfigurationAnalyzer.analyzeUDF(entries: udfEntries, reader: udfReader, cancellation: cancellation)
+            bootConfiguration = boot.value
+            bootConfigurationStatus = boot.status
+            volumeIdentifier = volume.volumeIdentifier
+            let identified = OSIdentificationAnalyzer.analyzeUDF(entries: udfEntries, reader: udfReader,
+                volumeIdentifier: volumeIdentifier, bootConfiguration: boot.value, cancellation: cancellation)
+            osIdentification = identified.value
+            osIdentificationStatus = identified.status
+        }
+        if cancellation.isCancelled {
+            efiStatus = .cancelled
+        }
+
+        return ISOCompatibilitySourceAnalysis(inventory: inventory,
+            isoEnumerationStatus: isoResult.status, udfEnumerationStatus: udfEnumerationStatus,
+            diagnostics: diagnostics, volumeIdentifier: volumeIdentifier, elTorito: elTorito,
+            efiCandidates: efiCandidates, efiDiscoveryStatus: efiStatus,
+            bootConfigurationStatus: bootConfigurationStatus, osIdentificationStatus: osIdentificationStatus,
+            bootConfiguration: bootConfiguration, osIdentification: osIdentification)
+    }
+
     static func inspectISO(reader: ISO9660FilesystemReader, destination: DestinationVolumeMetadata,
                            elTorito: ElToritoAnalysis? = nil, efiCandidates: [EFIBootCandidate] = [],
                            efiDiscoveryStatus: ISOFilesystemReadStatus? = nil,
@@ -411,6 +548,33 @@ enum CompatibilityEngine {
             }
         }
 
+        if cancellation.isCancelled { return cancelledPlan() }
+        func recordAnalyzerStatus(_ status: ISOFilesystemReadStatus?, id: String, name: String) -> Bool {
+            guard let status else { return true }
+            if status == .cancelled { return false }
+            guard status == .success else {
+                finding("\(id)-status-\(String(describing: status))", .enumeration, .warning,
+                        "\(name) analysis did not complete successfully (\(status)); compatibility evidence remains unverified.")
+                isComplete = false
+                return true
+            }
+            return true
+        }
+        if !recordAnalyzerStatus(request.bootConfigurationStatus, id: "boot-config", name: "Boot configuration")
+            || !recordAnalyzerStatus(request.osIdentificationStatus, id: "os-identification", name: "OS identification") {
+            return cancelledPlan()
+        }
+        if request.bootConfigurationStatus == .success && request.bootConfiguration == nil {
+            finding("boot-config-success-without-result", .bootDependency, .warning,
+                    "Boot configuration analysis reported success without an analysis result.")
+            isComplete = false
+        }
+        if request.osIdentificationStatus == .success && request.osIdentification == nil {
+            finding("os-identification-success-without-result", .osIdentification, .warning,
+                    "OS identification reported success without an analysis result.")
+            isComplete = false
+        }
+
         if let boot = request.bootConfiguration {
             if !boot.isComplete {
                 finding("boot-config-incomplete", .bootDependency, .warning,
@@ -460,6 +624,8 @@ enum CompatibilityEngine {
             }
         }
 
+        if cancellation.isCancelled { return cancelledPlan() }
+
         let outcome: CompatibilityOutcome
         if invalid { outcome = .invalidImage }
         else if unsupported { outcome = .unsupported }
@@ -489,8 +655,11 @@ enum CompatibilityEngine {
         switch dependency.type {
         case .filesystemLabel, .liveMediaLabel, .bootLabel, .stage2Label:
             guard let verified = destination.verifiedBootVisibleLabel else {
+                let userProvidedDetail = destination.userConfirmedBootVisibleLabel.map {
+                    " A user-confirmed label is recorded as \($0), but it has not been independently verified from the filesystem."
+                } ?? ""
                 finding(id, .bootDependency, .requiredAction,
-                        "Required label \(value) cannot be checked because no verified destination boot-visible label is available.", dependency.sourcePath, dependency.originalExpression)
+                        "Required label \(value) cannot be checked because no verified destination boot-visible label is available.\(userProvidedDetail)", dependency.sourcePath, dependency.originalExpression)
                 action(id, .verifyDestinationLabel, "Verify or choose a destination filesystem label required by this boot expression.", dependency.sourcePath, dependency.originalExpression)
                 isComplete = false
                 return

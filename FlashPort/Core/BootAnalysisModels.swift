@@ -1,6 +1,17 @@
 import Foundation
 
 enum ElToritoPlatform: Equatable, Sendable { case x86, powerPC, mac, efi, unknown(UInt8) }
+extension ElToritoPlatform {
+    var displayName: String {
+        switch self {
+        case .x86: return "BIOS x86"
+        case .powerPC: return "PowerPC"
+        case .mac: return "Mac"
+        case .efi: return "EFI"
+        case .unknown(let value): return "Unknown platform (\(value))"
+        }
+    }
+}
 enum ElToritoEmulation: Equatable, Sendable { case none, floppy1_2MB, floppy1_44MB, floppy2_88MB, hardDisk, unknown(UInt8) }
 struct ElToritoBootEntry: Equatable, Sendable {
     let platform: ElToritoPlatform

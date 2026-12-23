@@ -16,6 +16,10 @@ struct ContentView: View {
                 } else if let isoError = viewModel.isoError {
                     isoErrorSection(message: isoError)
                 }
+                if let analysis = viewModel.compatibilitySourceAnalysis {
+                    compatibilitySection(analysis: analysis, plan: viewModel.compatibilityPlan,
+                                        gentooPlan: viewModel.gentooCompatibilityPlan)
+                }
                 destinationSection
                 executionSection
                 if let report = viewModel.report {
@@ -63,7 +67,7 @@ struct ContentView: View {
                     .frame(width: 40, height: 40)
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("FlashPort — M0 & M1")
+                    Text("FlashPort — M0, M1 & M2")
                         .font(.headline)
                     Text("USB Access & Read-Only ISO Inspection")
                         .font(.subheadline)
@@ -72,7 +76,7 @@ struct ContentView: View {
             }
             .padding(.vertical, 4)
 
-            Text("Inspect an ISO image read-only from Files (metadata, streamed SHA-256, and basic header structures) or run the M0 external USB write/readback verification.")
+            Text("Inspect ISO filesystem and boot evidence read-only, review destination requirements, or run the M0 USB access test.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         }
@@ -196,6 +200,13 @@ struct ContentView: View {
                 }
             }
             .padding(.vertical, 2)
+        case .analyzing:
+            HStack(spacing: 10) {
+                ProgressView().controlSize(.small)
+                Text(viewModel.isoStage.statusText)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
         case .complete:
             HStack(spacing: 8) {
                 Image(systemName: "checkmark.circle.fill")
@@ -305,6 +316,220 @@ struct ContentView: View {
         }
     }
 
+    private func compatibilitySection(analysis: ISOCompatibilitySourceAnalysis,
+                                     plan: CompatibilityPlan?,
+                                     gentooPlan: GentooCompatibilityPlan?) -> some View {
+        Section("M2: Compatibility Review") {
+            if let os = analysis.osIdentification {
+                LabeledContent("Operating system", value: osName(os.distribution))
+                if let version = os.version { LabeledContent("Reported version", value: version) }
+                LabeledContent("Identification confidence", value: confidenceName(os.confidence))
+                if !os.isComplete { statusText("OS identification is incomplete; version or distribution remains unverified.", color: .orange) }
+                ForEach(os.conflictingEvidence.indices, id: \.self) { index in
+                    Text("Conflicting evidence: \(os.conflictingEvidence[index].source) — \(os.conflictingEvidence[index].description)")
+                        .font(.caption).foregroundStyle(.orange)
+                }
+            } else {
+                LabeledContent("Operating system", value: "Not identified")
+                LabeledContent("Identification status", value: readStatusName(analysis.osIdentificationStatus))
+                statusText("Unknown identification does not by itself mean the image is unsupported.", color: .secondary)
+            }
+
+            LabeledContent("Selected filesystem", value: filesystemName(analysis.inventory.filesystem))
+            LabeledContent("Filesystem enumeration", value: readStatusName(analysis.inventory.enumerationStatus))
+            LabeledContent("ISO 9660 view", value: readStatusName(analysis.isoEnumerationStatus))
+            LabeledContent("UDF view", value: analysis.udfEnumerationStatus.map { readStatusName($0) } ?? "Skipped (complete ISO view selected)")
+            if analysis.inventory.isViewDegraded {
+                statusText("The selected ISO filesystem view is degraded.", color: .orange)
+            }
+
+            if !analysis.elTorito.entries.isEmpty {
+                Text("Optical boot evidence")
+                    .font(.subheadline.weight(.semibold))
+                ForEach(Array(analysis.elTorito.entries.enumerated()), id: \.offset) { item in
+                    let entry = item.element
+                    Text("• \(entry.platform.displayName) entry; \(entry.bootableFlagSet ? "bootable flag set" : "bootable flag not set"). This is optical evidence only.")
+                        .font(.footnote)
+                }
+            } else {
+                LabeledContent("Optical boot evidence", value: readStatusName(analysis.elTorito.status))
+            }
+
+            Text("USB boot evidence")
+                .font(.subheadline.weight(.semibold))
+            LabeledContent("EFI removable-path scan", value: readStatusName(analysis.efiDiscoveryStatus))
+            if !analysis.efiCandidates.contains(where: { $0.isRemovableMediaPath }) {
+                Text("No BIOS USB bootloader validation is implemented by this analysis. Kernel path mentions alone are not BIOS USB evidence.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            let removableCandidates = analysis.efiCandidates.filter { $0.isRemovableMediaPath }
+            if removableCandidates.isEmpty {
+                Text("No validated removable-media EFI path candidate was found. Optical evidence does not establish USB compatibility.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            ForEach(Array(removableCandidates.enumerated()), id: \.offset) { item in
+                let candidate = item.element
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(candidate.path ?? "EFI path unavailable")
+                        .font(.footnote.monospaced())
+                    Text("\(architectureName(candidate.peValidation?.architecture ?? candidate.filenameArchitecture ?? .unknown)) · \(candidateStatus(candidate))")
+                        .font(.caption).foregroundStyle(candidate.failureStatus == nil && candidate.peValidation?.isValidPE == true ? Color.secondary : Color.orange)
+                    if candidate.isAmbiguousPathMatch { statusText("Multiple entries match this firmware path.", color: .orange) }
+                    if let failure = candidate.failureMessage { Text(failure).font(.caption).foregroundStyle(.orange) }
+                }
+            }
+            let embeddedCandidates = analysis.efiCandidates.filter { $0.evidenceKind == .elToritoEmbeddedImage }
+            if !embeddedCandidates.isEmpty {
+                Text("\(embeddedCandidates.count) embedded EFI El Torito image candidate(s); payload executables were not validated through this evidence.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+
+            if let boot = analysis.bootConfiguration {
+                LabeledContent("Boot configuration files", value: "\(boot.filesScanned) scanned · \(boot.isComplete ? "complete" : "incomplete")")
+                ForEach(Array(boot.dependencies.enumerated()), id: \.offset) { item in
+                    let dependency = item.element
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\(dependency.type.userLabel): \(dependency.literalValue ?? "Unresolved")")
+                            .font(.footnote)
+                        Text("\(dependency.sourcePath):\(dependency.lineNumber) · \(dependency.resolution.userLabel)")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Text(dependency.originalExpression)
+                            .font(.caption2.monospaced()).foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                    .padding(.vertical, 2)
+                }
+                ForEach(Array(boot.issues.enumerated()), id: \.offset) { item in
+                    let issue = item.element
+                    statusText("\(issue.path): \(issue.message)", color: .orange)
+                }
+                ForEach(boot.limitsExceeded, id: \.self) { limit in statusText(limit, color: .orange) }
+            } else {
+                statusText("Boot configuration analysis: \(readStatusName(analysis.bootConfigurationStatus)).", color: .orange)
+            }
+
+            if let metadata = viewModel.destinationMetadata {
+                Text("Destination")
+                    .font(.subheadline.weight(.semibold))
+                LabeledContent("Classified filesystem", value: destinationFilesystemName(metadata.filesystemKind))
+                LabeledContent("Filesystem", value: metadata.filesystemType ?? "Unknown")
+                LabeledContent("Available capacity", value: metadata.availableCapacity.map(formatByteCount) ?? "Unknown")
+                LabeledContent("Effective maximum individual file", value: metadata.effectiveMaximumFileSize.map(formatByteCount) ?? "Unknown")
+                if let provenance = metadata.effectiveMaximumFileSizeProvenance {
+                    Text("File-size limit: \(maximumFileSizeProvenanceName(provenance)).")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                LabeledContent("Read-only status", value: metadata.isReadOnly.map { $0 ? "Reported read-only" : "Not reported read-only" } ?? "Unknown")
+                LabeledContent("Selected folder", value: metadata.isVolumeRoot.map { $0 ? "Volume root" : "Not the volume root" } ?? "Root status unknown")
+                LabeledContent("Volume context", value: destinationContextName(metadata))
+                LabeledContent("Verified boot-visible label", value: metadata.verifiedBootVisibleLabel ?? "Unavailable")
+                if let userLabel = metadata.userConfirmedBootVisibleLabel {
+                    statusText("User-confirmed label: \(userLabel). It is not filesystem-verified.", color: .orange)
+                }
+                if metadata.providerStatus != .notConfirmedUbiquitous {
+                    statusText("Volume values may describe provider backing storage rather than an external drive.", color: .orange)
+                }
+                if !metadata.propertyFailures.isEmpty || !metadata.unavailableProperties.isEmpty {
+                    DisclosureGroup("Destination metadata details") {
+                        ForEach(Array(metadata.propertyFailures.enumerated()), id: \.offset) { item in
+                            Text(item.element).font(.caption).foregroundStyle(.secondary)
+                        }
+                        if !metadata.unavailableProperties.isEmpty {
+                            Text("Unavailable properties: \(metadata.unavailableProperties.joined(separator: ", "))")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                LabeledContent("Logical file storage requirement", value: plan?.requiredStorageBytes.map(formatByteCount) ?? "Unavailable or incomplete")
+            } else if viewModel.destinationMetadataIsLoading {
+                ProgressView("Inspecting destination metadata…")
+            } else if let error = viewModel.destinationMetadataError {
+                statusText("Destination metadata unavailable: \(error)", color: .orange)
+                Button("Retry destination inspection") { viewModel.retryDestinationMetadataInspection() }
+            } else {
+                Text("Select a destination to calculate destination-dependent requirements. Source analysis is available without one.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+
+            if let plan {
+                HStack(spacing: 8) {
+                    Image(systemName: outcomeSymbol(plan.outcome))
+                    Text(outcomeName(plan.outcome)).font(.headline)
+                }
+                .foregroundStyle(outcomeColor(plan.outcome))
+                Text("This is a structural planning result, not a guarantee that the image will boot or pass Secure Boot.")
+                    .font(.caption).foregroundStyle(.secondary)
+
+                if !plan.findings.isEmpty {
+                    DisclosureGroup("Findings (\(plan.findings.count))") {
+                        ForEach(plan.findings) { finding in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(finding.message).font(.footnote)
+                                if let path = finding.path { Text(path).font(.caption.monospaced()).foregroundStyle(.secondary) }
+                                if let expression = finding.expression { Text(expression).font(.caption2.monospaced()).foregroundStyle(.secondary) }
+                            }.padding(.vertical, 3)
+                        }
+                    }
+                }
+                if !plan.requiredActions.isEmpty {
+                    DisclosureGroup("Required actions (\(plan.requiredActions.count))") {
+                        ForEach(plan.requiredActions) { action in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(action.description).font(.footnote)
+                                if let path = action.path { Text(path).font(.caption.monospaced()).foregroundStyle(.secondary) }
+                            }.padding(.vertical, 2)
+                        }
+                    }
+                }
+            } else if viewModel.compatibilityPlanning {
+                ProgressView("Calculating compatibility plan…")
+                Button("Cancel compatibility planning", role: .destructive) {
+                    viewModel.cancelCompatibilityPlanning()
+                }
+            } else if viewModel.compatibilitySourceAnalysis != nil && viewModel.destinationMetadata != nil {
+                Text("Compatibility planning was cancelled or has not completed.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                Button("Retry compatibility planning") { viewModel.retryCompatibilityPlanning() }
+            } else {
+                Text("Compatibility outcome is pending destination inspection.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+
+            if let gentooPlan, gentooPlan.outcome != .noGentooProfile {
+                DisclosureGroup("Gentoo profile · \(gentooOutcomeName(gentooPlan.outcome))") {
+                    Text(gentooPlan.isComplete ? "Profile analysis complete." : "Profile analysis is conditional or incomplete.")
+                        .font(.caption).foregroundStyle(gentooPlan.isComplete ? Color.secondary : Color.orange)
+                    ForEach(gentooPlan.findings.filter { $0.id.hasPrefix("gentoo-") }) { finding in
+                        Text(finding.message).font(.footnote).foregroundStyle(finding.disposition == .requiredAction ? Color.orange : Color.secondary)
+                    }
+                    ForEach(gentooPlan.requiredActions) { action in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(action.description).font(.footnote)
+                            if let path = action.path { Text(path).font(.caption.monospaced()).foregroundStyle(.secondary) }
+                        }
+                    }
+                    ForEach(gentooPlan.proposals) { proposal in
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("\(proposal.path):\(proposal.lineNumber)").font(.caption.monospaced())
+                            Text(proposal.recognizedExpression).font(.caption.monospaced())
+                            Text("Proposed: \(proposal.proposedExpression)").font(.caption.monospaced())
+                            Text("Target label: \(proposal.targetDestinationLabel) (\(gentooLabelProvenanceName(proposal.destinationLabelProvenance))) · proposal only; not applied")
+                                .font(.caption2).foregroundStyle(.orange)
+                        }.padding(.vertical, 3)
+                    }
+                }
+            }
+
+            if analysis.inventory.isViewDegraded || !analysis.diagnostics.isEmpty {
+                DisclosureGroup("Filesystem analysis details") {
+                    ForEach(Array(analysis.diagnostics.enumerated()), id: \.offset) { item in
+                        Text(item.element).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                    }
+                }
+            }
+        }
+    }
+
     // MARK: - M0: USB Access Proof of Feasibility
 
     private var destinationSection: some View {
@@ -335,6 +560,41 @@ struct ContentView: View {
                     Text("Folder confirmed accessible via security-scoped URL.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
+                }
+                if viewModel.destinationMetadataIsLoading {
+                    ProgressView("Inspecting volume metadata…")
+                }
+                if let metadata = viewModel.destinationMetadata {
+                    LabeledContent("Classified filesystem", value: destinationFilesystemName(metadata.filesystemKind))
+                    LabeledContent("Filesystem", value: metadata.filesystemType ?? "Unknown")
+                    LabeledContent("Available capacity", value: metadata.availableCapacity.map(formatByteCount) ?? "Unknown")
+                    LabeledContent("Effective maximum individual file", value: metadata.effectiveMaximumFileSize.map(formatByteCount) ?? "Unknown")
+                    if let provenance = metadata.effectiveMaximumFileSizeProvenance {
+                        Text("File-size limit: \(maximumFileSizeProvenanceName(provenance)).")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    LabeledContent("Volume root", value: metadata.isVolumeRoot.map { $0 ? "Yes" : "No" } ?? "Unknown")
+                    if let name = metadata.volumeName {
+                        LabeledContent("Reported volume name", value: name)
+                    }
+                    LabeledContent("Verified boot-visible label", value: metadata.verifiedBootVisibleLabel ?? "Not available")
+                    if let confirmed = metadata.userConfirmedBootVisibleLabel {
+                        statusText("User-confirmed label: \(confirmed). This is not filesystem-verified.", color: .orange)
+                    }
+                    if metadata.verifiedBootVisibleLabel == nil {
+                        TextField("Boot-visible label (optional)", text: $viewModel.destinationLabelInput)
+                            .textInputAutocapitalization(.characters)
+                            .autocorrectionDisabled()
+                        Button("Use this as a user-confirmed label") {
+                            viewModel.confirmDestinationLabelInput()
+                        }
+                        Text("Your input remains an assumption; it will not be presented as a verified filesystem label.")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+                if let metadataError = viewModel.destinationMetadataError {
+                    statusText("Volume metadata unavailable: \(metadataError)", color: .orange)
+                    Button("Retry volume inspection") { viewModel.retryDestinationMetadataInspection() }
                 }
             } else {
                 HStack(spacing: 8) {
@@ -460,6 +720,147 @@ struct ContentView: View {
                 .textSelection(.enabled)
         }
         .padding(.vertical, 2)
+    }
+
+    private func statusText(_ text: String, color: Color) -> some View {
+        Text(text).font(.caption).foregroundStyle(color)
+    }
+
+    private func osName(_ distribution: OSDistribution) -> String {
+        switch distribution {
+        case .gentoo: return "Gentoo Linux"
+        case .ubuntu: return "Ubuntu"
+        case .linuxMint: return "Linux Mint"
+        case .debian: return "Debian"
+        case .fedora: return "Fedora"
+        case .archLinux: return "Arch Linux"
+        case .windows: return "Windows installation media"
+        case .windowsPE: return "Windows PE"
+        case .unknown: return "Unknown or custom"
+        }
+    }
+
+    private func confidenceName(_ confidence: OSIdentificationConfidence) -> String {
+        switch confidence { case .high: return "High"; case .medium: return "Moderate"; case .low: return "Low" }
+    }
+
+    private func filesystemName(_ filesystem: CompatibilitySourceFilesystem) -> String {
+        switch filesystem {
+        case .udf: return "UDF"
+        case .iso9660(let view):
+            guard let view else { return "ISO 9660 view not selected" }
+            switch view { case .primary: return "ISO 9660"; case .rockRidge: return "Rock Ridge"; case .joliet: return "Joliet" }
+        }
+    }
+
+    private func destinationFilesystemName(_ kind: DestinationFilesystemKind) -> String {
+        switch kind {
+        case .fat32: return "FAT32"
+        case .fat: return "FAT (variant not established)"
+        case .exFAT: return "exFAT"
+        case .ntfs: return "NTFS"
+        case .apfs: return "APFS"
+        case .hfsPlus: return "HFS+"
+        case .other: return "Other"
+        case .unknown: return "Unknown"
+        }
+    }
+
+    private func maximumFileSizeProvenanceName(_ provenance: DestinationMaximumFileSizeProvenance) -> String {
+        switch provenance {
+        case .reported: return "reported by Foundation"
+        case .derived: return "derived from FAT32's known file-size constraint"
+        case .reportedAndDerived: return "the tighter of Foundation-reported and FAT32-derived constraints"
+        }
+    }
+
+    private func gentooLabelProvenanceName(_ provenance: GentooDestinationLabelProvenance) -> String {
+        switch provenance {
+        case .independentlyVerified: return "independently verified"
+        case .userConfirmed: return "user-confirmed, not independently verified"
+        }
+    }
+
+    private func gentooOutcomeName(_ outcome: GentooCompatibilityOutcome) -> String {
+        switch outcome {
+        case .noGentooProfile: return "not applicable"
+        case .matchingLabels: return "labels match"
+        case .correctionProposalsAvailable: return "conditional proposals available"
+        case .requiredAction: return "action required"
+        case .unverified: return "unverified"
+        case .cancelled: return "cancelled"
+        }
+    }
+
+    private func readStatusName(_ status: ISOFilesystemReadStatus) -> String {
+        switch status {
+        case .success: return "Complete"
+        case .malformed: return "Malformed"
+        case .unsupported: return "Unsupported layout"
+        case .incomplete: return "Incomplete"
+        case .cancelled: return "Cancelled"
+        case .ioFailure: return "Read failed"
+        }
+    }
+
+    private func architectureName(_ architecture: EFIArchitecture) -> String {
+        switch architecture {
+        case .ia32: return "32-bit x86"
+        case .x64: return "x86-64"
+        case .arm: return "32-bit ARM"
+        case .arm64: return "ARM64"
+        case .riscv64: return "RISC-V 64-bit"
+        case .unknown: return "Unknown architecture"
+        }
+    }
+
+    private func candidateStatus(_ candidate: EFIBootCandidate) -> String {
+        if candidate.architectureMismatch { return "Filename and PE architecture mismatch" }
+        if let validation = candidate.peValidation, validation.isValidPE {
+            return validation.imageKind == .application ? "PE/COFF application structure validated" : "PE/COFF driver structure validated"
+        }
+        return candidate.failureStatus.map(readStatusName) ?? "PE/COFF not validated"
+    }
+
+    private func destinationContextName(_ metadata: DestinationVolumeMetadata) -> String {
+        if metadata.providerStatus != .notConfirmedUbiquitous { return "Provider context uncertain" }
+        if metadata.isInternal == true { return "Internal volume (not treated as external)" }
+        if metadata.isLocal == false { return "Non-local volume" }
+        if metadata.isRemovable == true { return "Reported removable media; USB is not established" }
+        if metadata.isInternal == false && metadata.isLocal == true { return "Local non-internal volume" }
+        return "External-device status unverified"
+    }
+
+    private func outcomeName(_ outcome: CompatibilityOutcome) -> String {
+        switch outcome {
+        case .compatibleCandidate: return "Candidate appears compatible on inspected evidence"
+        case .adaptableCandidate: return "Adaptation may be possible"
+        case .actionRequired: return "Action required"
+        case .unverified: return "Evidence incomplete or unverified"
+        case .unsupported: return "Unsupported layout or entry type"
+        case .invalidImage: return "Invalid image structure"
+        case .cancelled: return "Analysis cancelled"
+        }
+    }
+
+    private func outcomeSymbol(_ outcome: CompatibilityOutcome) -> String {
+        switch outcome {
+        case .compatibleCandidate: return "checkmark.circle"
+        case .adaptableCandidate: return "wrench.and.screwdriver"
+        case .actionRequired: return "exclamationmark.circle"
+        case .unverified: return "questionmark.circle"
+        case .unsupported, .invalidImage: return "xmark.octagon"
+        case .cancelled: return "slash.circle"
+        }
+    }
+
+    private func outcomeColor(_ outcome: CompatibilityOutcome) -> Color {
+        switch outcome {
+        case .compatibleCandidate: return .green
+        case .adaptableCandidate, .actionRequired: return .orange
+        case .unverified, .cancelled: return .secondary
+        case .unsupported, .invalidImage: return .red
+        }
     }
 
     private func colorForFinding(_ status: ISOStructureFinding.FindingStatus) -> Color {

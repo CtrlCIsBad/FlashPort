@@ -28,7 +28,8 @@ enum ISOStructureParser {
                 warnings: ["The file is empty (0 bytes) and contains no ISO structures."],
                 inspectedHeaderBytes: bytes.count,
                 primaryVolumeDescriptor: nil,
-                supplementaryVolumeDescriptors: []
+                supplementaryVolumeDescriptors: [],
+                elToritoCatalogLBA: nil
             )
         }
 
@@ -84,7 +85,8 @@ enum ISOStructureParser {
             warnings: warnings,
             inspectedHeaderBytes: bytes.count,
             primaryVolumeDescriptor: hasValidatedISODescriptorSequence ? volumeScan.primaryVolumeDescriptor : nil,
-            supplementaryVolumeDescriptors: volumeScan.supplementaryVolumeDescriptors
+            supplementaryVolumeDescriptors: volumeScan.supplementaryVolumeDescriptors,
+            elToritoCatalogLBA: volumeScan.elToritoCatalogLBA
         )
     }
 
@@ -94,7 +96,7 @@ enum ISOStructureParser {
         bytes: [UInt8],
         totalByteCount: UInt64,
         bootCatalogReader: ((UInt64, Int) throws -> Data?)?
-    ) -> (findings: [ISOStructureFinding], warnings: [String], primaryVolumeDescriptor: ISO9660PrimaryVolumeDescriptor?, supplementaryVolumeDescriptors: [ISO9660SupplementaryVolumeDescriptor]) {
+    ) -> (findings: [ISOStructureFinding], warnings: [String], primaryVolumeDescriptor: ISO9660PrimaryVolumeDescriptor?, supplementaryVolumeDescriptors: [ISO9660SupplementaryVolumeDescriptor], elToritoCatalogLBA: UInt32?) {
         var findings: [ISOStructureFinding] = []
         var warnings: [String] = []
 
@@ -102,12 +104,12 @@ enum ISOStructureParser {
             if totalByteCount > UInt64(systemAreaBytes) {
                 warnings.append("Volume descriptor area at offset 32,768 is truncated.")
             }
-            return (findings, warnings, nil, [])
+            return (findings, warnings, nil, [], nil)
         }
 
         guard bytes.count >= systemAreaBytes + sectorSize else {
             warnings.append("Header buffer was too short to inspect offset 32,768.")
-            return (findings, warnings, nil, [])
+            return (findings, warnings, nil, [], nil)
         }
 
         var sawISO9660PVD = false
@@ -400,7 +402,7 @@ enum ISOStructureParser {
             )
         }
 
-        return (findings, warnings, primaryVolumeDescriptor, supplementaryVolumeDescriptors)
+        return (findings, warnings, primaryVolumeDescriptor, supplementaryVolumeDescriptors, elToritoCatalogLBA)
     }
 
     private static func validatePrimaryVolumeDescriptor(

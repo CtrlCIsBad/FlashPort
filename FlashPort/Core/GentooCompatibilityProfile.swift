@@ -95,13 +95,30 @@ enum GentooCompatibilityProfile {
                          isComplete: false, successfulBootGuaranteed: false)
         }
 
-        guard let destinationLabel = destination.verifiedBootVisibleLabel else {
+        let destinationLabel: String
+        let labelProvenance: GentooDestinationLabelProvenance
+        if let verified = destination.verifiedBootVisibleLabel {
+            destinationLabel = verified
+            labelProvenance = .independentlyVerified
+        } else if let userConfirmed = destination.userConfirmedBootVisibleLabel {
+            destinationLabel = userConfirmed
+            labelProvenance = .userConfirmed
+            findings.append(.init(id: "gentoo-user-confirmed-label", kind: .bootDependency,
+                disposition: .requiredAction,
+                message: "Conditional proposals use the user-confirmed destination label \(userConfirmed); the label is not independently verified.",
+                path: nil, expression: nil))
+            if !actions.contains(where: { $0.kind == .verifyDestinationLabel }) {
+                actions.append(.init(id: "gentoo-verify-label", kind: .verifyDestinationLabel,
+                    description: "Independently verify the destination boot-visible filesystem label before relying on these conditional proposals.",
+                    path: nil, expression: nil))
+            }
+        } else {
             findings.append(.init(id: "gentoo-destination-label-unverified", kind: .bootDependency,
                 disposition: .requiredAction,
-                message: "The destination's boot-visible label is not verified. Reported volume names are not used as a substitute.",
+                message: "The destination's boot-visible label is unavailable. Reported volume names are not used as a substitute.",
                 path: nil, expression: nil))
             actions.append(.init(id: "gentoo-verify-label", kind: .verifyDestinationLabel,
-                description: "Verify the destination's boot-visible filesystem label or choose a label before correcting Gentoo entries.",
+                description: "Independently verify the destination's boot-visible filesystem label or explicitly provide a user-confirmed label for conditional proposals.",
                 path: nil, expression: nil))
             return .init(outcome: .requiredAction, proposals: [], findings: findings, requiredActions: actions,
                          isComplete: false, successfulBootGuaranteed: false)
@@ -109,11 +126,11 @@ enum GentooCompatibilityProfile {
         guard validProposedLabel(destinationLabel) else {
             findings.append(.init(id: "gentoo-destination-label-unsafe", kind: .destinationFilesystem,
                 disposition: .requiredAction,
-                message: "The verified destination label contains characters unsupported for a safe targeted Gentoo token correction.",
+                message: "The destination label contains characters unsupported for a safe targeted Gentoo token correction.",
                 path: nil, expression: nil))
             let unsafeAction = CompatibilityRequiredAction(id: "gentoo-destination-label-unsafe",
                 kind: .verifyDestinationLabel,
-                description: "Choose and independently verify a label containing only ASCII letters, digits, underscores, or hyphens.",
+                description: "Choose a label containing only ASCII letters, digits, underscores, or hyphens, then verify it independently if it is to be relied on.",
                 path: nil, expression: nil)
             return .init(outcome: .requiredAction, proposals: [], findings: findings,
                          requiredActions: genericPlan.requiredActions + [unsafeAction], isComplete: false,
@@ -122,10 +139,10 @@ enum GentooCompatibilityProfile {
         if destination.filesystemKind == .fat32 && (destinationLabel.utf8.count > 11 || !validFATLabel(destinationLabel)) {
             findings.append(.init(id: "gentoo-fat32-label-invalid", kind: .destinationFilesystem,
                 disposition: .requiredAction,
-                message: "The verified destination label cannot be represented as a FAT32 11-character volume label.",
+                message: "The destination label cannot be represented as a FAT32 11-character volume label.",
                 path: nil, expression: nil))
             actions.append(.init(id: "gentoo-fat32-label-invalid", kind: .verifyDestinationLabel,
-                description: "Choose and independently verify a FAT32-compatible label of at most 11 bytes.", path: nil, expression: nil))
+                description: "Choose a FAT32-compatible label of at most 11 bytes and independently verify it before relying on a proposal.", path: nil, expression: nil))
             return .init(outcome: .requiredAction, proposals: [], findings: findings, requiredActions: actions,
                          isComplete: false, successfulBootGuaranteed: false)
         }
@@ -133,7 +150,9 @@ enum GentooCompatibilityProfile {
         let sourceLabel = literals[0]
         if sourceLabel == destinationLabel {
             findings.append(.init(id: "gentoo-labels-match", kind: .bootDependency, disposition: .information,
-                message: "Recognized Gentoo label dependencies match the independently verified destination label.",
+                message: labelProvenance == .independentlyVerified
+                    ? "Recognized Gentoo label dependencies match the independently verified destination label."
+                    : "Recognized Gentoo label dependencies match the user-confirmed label; independent verification is still required.",
                 path: nil, expression: nil))
             let complete = isComplete && actions.isEmpty
             return .init(outcome: .matchingLabels, proposals: [], findings: findings,
@@ -161,7 +180,8 @@ enum GentooCompatibilityProfile {
             }
             proposals.append(.init(id: "\(dependency.sourcePath):\(dependency.lineNumber):\(kind.rawValue)",
                 path: dependency.sourcePath, lineNumber: dependency.lineNumber, dependencyKind: kind,
-                currentLabel: oldLabel, verifiedDestinationLabel: destinationLabel,
+                currentLabel: oldLabel, targetDestinationLabel: destinationLabel,
+                destinationLabelProvenance: labelProvenance,
                 recognizedExpression: token.raw, proposedExpression: replacement))
         }
         if proposalFailure || proposals.count != relevant.count {
@@ -169,7 +189,9 @@ enum GentooCompatibilityProfile {
                          isComplete: false, successfulBootGuaranteed: false)
         }
         findings.append(.init(id: "gentoo-label-mismatch", kind: .bootDependency, disposition: .requiredAction,
-            message: "Gentoo boot entries use \(sourceLabel), but the verified destination label is \(destinationLabel). Targeted proposals are available; no source file is changed.",
+            message: labelProvenance == .independentlyVerified
+                ? "Gentoo boot entries use \(sourceLabel), but the verified destination label is \(destinationLabel). Targeted proposals are available; no source file is changed."
+                : "Gentoo boot entries use \(sourceLabel), while the user-confirmed destination label is \(destinationLabel). Conditional proposals are available pending independent verification; no source file is changed.",
             path: proposals.first?.path, expression: proposals.first?.recognizedExpression))
         actions.append(.init(id: "gentoo-label-mismatch", kind: .updateRecognizedBootDependency,
             description: "Review the targeted GRUB and kernel label token proposals while preserving all surrounding configuration content.",
@@ -177,9 +199,13 @@ enum GentooCompatibilityProfile {
         let correctedIDs = Set(relevant.map { pair in
             "dependency-\(pair.0.sourcePath)-\(pair.0.lineNumber)-\(pair.0.type.rawValue)-\(pair.0.literalValue ?? String(describing: pair.0.resolution))"
         })
-        let unrelatedActions = actions.filter { !correctedIDs.contains($0.id) }
+        let unrelatedActions = actions.filter {
+            !($0.kind == .resolveBootDependency && correctedIDs.contains($0.id))
+        }
         return .init(outcome: .correctionProposalsAvailable, proposals: proposals, findings: findings,
-                     requiredActions: unrelatedActions, isComplete: isComplete, successfulBootGuaranteed: false)
+                     requiredActions: unrelatedActions,
+                     isComplete: isComplete && labelProvenance == .independentlyVerified,
+                     successfulBootGuaranteed: false)
     }
 
     private static func isGrubSearch(_ dependency: BootConfigurationDependency) -> Bool {
