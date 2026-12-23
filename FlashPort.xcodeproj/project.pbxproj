@@ -53,6 +53,10 @@
 		C0000000000000000000002F /* OSIdentificationModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0000000000000000000002F /* OSIdentificationModels.swift */; };
 		C00000000000000000000030 /* OSIdentificationAnalyzer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000030 /* OSIdentificationAnalyzer.swift */; };
 		C00000000000000000000031 /* OSIdentificationAnalyzerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000031 /* OSIdentificationAnalyzerTests.swift */; };
+		C00000000000000000000032 /* DestinationVolumeMetadata.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000032 /* DestinationVolumeMetadata.swift */; };
+		C00000000000000000000033 /* DestinationVolumeInspectionService.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000033 /* DestinationVolumeInspectionService.swift */; };
+		C00000000000000000000034 /* DestinationVolumeInspectionServiceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000034 /* DestinationVolumeInspectionServiceTests.swift */; };
+		C00000000000000000000035 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000035 /* PrivacyInfo.xcprivacy */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -115,6 +119,10 @@
 		B0000000000000000000002F /* OSIdentificationModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OSIdentificationModels.swift; sourceTree = "<group>"; };
 		B00000000000000000000030 /* OSIdentificationAnalyzer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OSIdentificationAnalyzer.swift; sourceTree = "<group>"; };
 		B00000000000000000000031 /* OSIdentificationAnalyzerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OSIdentificationAnalyzerTests.swift; sourceTree = "<group>"; };
+		B00000000000000000000032 /* DestinationVolumeMetadata.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DestinationVolumeMetadata.swift; sourceTree = "<group>"; };
+		B00000000000000000000033 /* DestinationVolumeInspectionService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DestinationVolumeInspectionService.swift; sourceTree = "<group>"; };
+		B00000000000000000000034 /* DestinationVolumeInspectionServiceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DestinationVolumeInspectionServiceTests.swift; sourceTree = "<group>"; };
+		B00000000000000000000035 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -191,6 +199,7 @@
 				B0000000000000000000002D /* BootConfigurationAnalyzer.swift */,
 				B0000000000000000000002F /* OSIdentificationModels.swift */,
 				B00000000000000000000030 /* OSIdentificationAnalyzer.swift */,
+				B00000000000000000000032 /* DestinationVolumeMetadata.swift */,
 			);
 			path = Core;
 			sourceTree = "<group>";
@@ -203,6 +212,7 @@
 				B0000000000000000000000D /* CoordinatedFileAccessor.swift */,
 				B00000000000000000000019 /* ISOFilePicker.swift */,
 				B0000000000000000000001A /* ISOInspectionService.swift */,
+				B00000000000000000000033 /* DestinationVolumeInspectionService.swift */,
 			);
 			path = Services;
 			sourceTree = "<group>";
@@ -227,6 +237,7 @@
 			isa = PBXGroup;
 			children = (
 				B00000000000000000000010 /* Assets.xcassets */,
+				B00000000000000000000035 /* PrivacyInfo.xcprivacy */,
 			);
 			path = Resources;
 			sourceTree = "<group>";
@@ -249,6 +260,7 @@
 				B0000000000000000000002B /* EFIBootloaderInspectorTests.swift */,
 				B0000000000000000000002E /* BootConfigurationAnalyzerTests.swift */,
 				B00000000000000000000031 /* OSIdentificationAnalyzerTests.swift */,
+				B00000000000000000000034 /* DestinationVolumeInspectionServiceTests.swift */,
 			);
 			path = FlashPortTests;
 			sourceTree = "<group>";
@@ -344,6 +356,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				C00000000000000000000010 /* Assets.xcassets in Resources */,
+				C00000000000000000000035 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -389,6 +402,8 @@
 				C0000000000000000000002D /* BootConfigurationAnalyzer.swift in Sources */,
 				C0000000000000000000002F /* OSIdentificationModels.swift in Sources */,
 				C00000000000000000000030 /* OSIdentificationAnalyzer.swift in Sources */,
+				C00000000000000000000032 /* DestinationVolumeMetadata.swift in Sources */,
+				C00000000000000000000033 /* DestinationVolumeInspectionService.swift in Sources */,
 				C00000000000000000000019 /* ISOFilePicker.swift in Sources */,
 				C0000000000000000000001A /* ISOInspectionService.swift in Sources */,
 			);
@@ -413,6 +428,7 @@
 				C0000000000000000000002B /* EFIBootloaderInspectorTests.swift in Sources */,
 				C0000000000000000000002E /* BootConfigurationAnalyzerTests.swift in Sources */,
 				C00000000000000000000031 /* OSIdentificationAnalyzerTests.swift in Sources */,
+				C00000000000000000000034 /* DestinationVolumeInspectionServiceTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

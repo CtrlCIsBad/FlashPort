@@ -199,7 +199,7 @@ private struct SystemISOFileDownloader: ISOFileDownloading {
     }
 }
 
-private final class SystemISOFileCoordinator: ISOFileCoordinating, @unchecked Sendable {
+final class SystemISOFileCoordinator: ISOFileCoordinating, @unchecked Sendable {
     private let coordinator = NSFileCoordinator(filePresenter: nil)
 
     func coordinateReadingItem(at url: URL, accessor: (URL) -> Void) -> NSError? {
