@@ -283,7 +283,7 @@ final class FlashPortViewModel: ObservableObject {
         guard let destinationMetadata else { return }
         let value = destinationLabelInput.trimmingCharacters(in: .whitespacesAndNewlines)
         destinationLabelInput = value
-        destinationMetadata = destinationMetadata.confirmingBootVisibleLabel(value.isEmpty ? nil : value)
+        self.destinationMetadata = destinationMetadata.confirmingBootVisibleLabel(value.isEmpty ? nil : value)
         recalculateCompatibility()
     }
 
