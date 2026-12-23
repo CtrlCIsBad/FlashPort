@@ -123,7 +123,11 @@ enum EFIBootloaderInspector {
             }
             try check(cancellation)
             return .success(result)
-        } catch let failure as ISOFilesystemFailure { return .failure(failure.status, failure.message) }
+        } catch let failure as ISOFilesystemFailure {
+            return .failure(failure.status, failure.message)
+        } catch {
+            return .failure(.ioFailure, "EFI discovery failed: \(error.localizedDescription)")
+        }
     }
 
     static func embeddedEFIEntries(from analysis: ElToritoAnalysis) -> [EFIBootCandidate] {
