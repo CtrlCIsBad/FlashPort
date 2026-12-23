@@ -449,20 +449,7 @@ struct UDFDescriptorParser {
         var data = try reads.read(offset: offset, length: Int(Self.blockSize))
         if data.allSatisfy({ $0 == 0 }) { return nil }
         let prefix = Bytes(storage: data)
-        var checksum: UInt8 = 0
-        for index in 0..<16 where index != 4 {
-            checksum &+= prefix[index]
-        }
-        guard checksum == prefix[4], prefix[5] == 0 else {
-            throw malformed("Invalid UDF tag checksum or reserved byte at sector \(sector).")
-        }
-        guard UInt64(prefix.u32(12)) == location else {
-            throw malformed("Invalid UDF tag location at sector \(sector).")
-        }
-        let version = prefix.u16(2)
-        guard version == 2 || version == 3 else {
-            throw unsupported("Unsupported UDF descriptor tag version \(version) at sector \(sector).")
-        }
+        try Self.validateTag(prefix, location: location, context: "sector \(sector)")
         guard let kind = Kind(rawValue: prefix.u16(0)) else {
             throw unsupported("Unsupported UDF descriptor tag identifier \(prefix.u16(0)) at sector \(sector).")
         }
@@ -489,6 +476,26 @@ struct UDFDescriptorParser {
         return Descriptor(kind: kind, bytes: Bytes(storage: Array(data.prefix(descriptorLength))), blockCount: blocks)
     }
 
+    static func validateTag(_ prefix: Bytes, location: UInt64, context: String) throws {
+        guard prefix.storage.count >= 16 else {
+            throw ISOFilesystemFailure(.malformed, "Truncated UDF tag at \(context).")
+        }
+        var checksum: UInt8 = 0
+        for index in 0..<16 where index != 4 {
+            checksum &+= prefix[index]
+        }
+        guard checksum == prefix[4], prefix[5] == 0 else {
+            throw ISOFilesystemFailure(.malformed, "Invalid UDF tag checksum or reserved byte at \(context).")
+        }
+        guard UInt64(prefix.u32(12)) == location else {
+            throw ISOFilesystemFailure(.malformed, "Invalid UDF tag location at \(context).")
+        }
+        let version = prefix.u16(2)
+        guard version == 2 || version == 3 else {
+            throw ISOFilesystemFailure(.unsupported, "Unsupported UDF descriptor tag version \(version) at \(context).")
+        }
+    }
+
     private func descriptorSize(_ kind: Kind, prefix: Bytes) throws -> UInt64 {
         // Widen the UInt32 on-disc counts before performing any arithmetic.
         switch kind {
@@ -506,7 +513,7 @@ struct UDFDescriptorParser {
         }
     }
 
-    private static func crc16(_ bytes: ArraySlice<UInt8>) -> UInt16 {
+    static func crc16(_ bytes: ArraySlice<UInt8>) -> UInt16 {
         var crc: UInt16 = 0
         for byte in bytes {
             crc ^= UInt16(byte) << 8
@@ -544,32 +551,34 @@ struct UDFDescriptorParser {
             throw malformed("Invalid UDF d-string length or padding.")
         }
         if length == 0 { return "" }
-        let encoded = field.prefix(length)
-        guard let compression = encoded.first else { throw malformed("Missing UDF d-string compression ID.") }
+        return try Self.decodeCS0(field.prefix(length), field: "d-string")
+    }
+
+    static func decodeCS0(_ encoded: ArraySlice<UInt8>, field: String) throws -> String {
         let characters = encoded.dropFirst()
         var scalars = String.UnicodeScalarView()
-        switch compression {
-        case 8 where !characters.isEmpty:
+        switch encoded.first {
+        case .some(8) where !characters.isEmpty:
             for byte in characters {
-                guard byte != 0 else { throw malformed("A UDF d-string contains a null character.") }
+                guard byte != 0 else { throw ISOFilesystemFailure(.malformed, "A UDF \(field) contains a null character.") }
                 scalars.append(UnicodeScalar(byte))
             }
-        case 16 where !characters.isEmpty && characters.count.isMultiple(of: 2):
+        case .some(16) where !characters.isEmpty && characters.count.isMultiple(of: 2):
             for index in stride(from: characters.startIndex, to: characters.endIndex, by: 2) {
                 let value = UInt16(characters[index]) << 8 | UInt16(characters[index + 1])
                 guard value != 0, value != 0xfeff, value != 0xfffe, value != 0xffff,
                       let scalar = UnicodeScalar(value) else {
-                    throw malformed("A UDF d-string contains an invalid OSTA Unicode character.")
+                    throw ISOFilesystemFailure(.malformed, "A UDF \(field) contains an invalid OSTA Unicode character.")
                 }
                 scalars.append(scalar)
             }
         default:
-            throw malformed("Invalid UDF d-string compression ID or character length.")
+            throw ISOFilesystemFailure(.malformed, "Invalid UDF \(field) compression ID or character length.")
         }
         return String(scalars)
     }
 
-    private struct Bytes {
+    struct Bytes {
         let storage: [UInt8]
         var body: ArraySlice<UInt8> { storage.dropFirst(16) }
 
@@ -590,9 +599,9 @@ struct UDFDescriptorParser {
         }
     }
 
-    private enum Stop: Error { case metadataBudget }
+    enum Stop: Error { case metadataBudget }
 
-    private struct MetadataReads {
+    struct MetadataReads {
         let reader: ByteChunkReading
         let byteCount: UInt64
         let limits: ISOFilesystemLimits
@@ -640,7 +649,7 @@ struct UDFDescriptorParser {
         }
     }
 
-    private static func checkCancellation(_ cancellation: InspectionCancellationToken) throws {
+    static func checkCancellation(_ cancellation: InspectionCancellationToken) throws {
         if cancellation.isCancelled { throw ISOFilesystemFailure(.cancelled, "UDF metadata parsing was cancelled.") }
     }
 

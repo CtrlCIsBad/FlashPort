@@ -43,3 +43,22 @@ struct UDFVolumeDiscovery: Equatable, Sendable {
     let usedReserveSequence: Bool
     let diagnostics: [String]
 }
+
+enum UDFEntryType: Equatable, Sendable {
+    case regularFile, directory
+}
+
+enum UDFFileAllocation: Equatable, Sendable {
+    case embedded(byteOffset: UInt64, byteLength: UInt32)
+    case recorded([UDFRecordedExtent])
+}
+
+struct UDFFilesystemEntry: Equatable, Sendable {
+    let path: [String]
+    let type: UDFEntryType
+    let icb: UDFRecordedExtent
+    let logicalSize: UInt64
+    let allocation: UDFFileAllocation
+
+    var pathString: String { path.joined(separator: "/") }
+}
