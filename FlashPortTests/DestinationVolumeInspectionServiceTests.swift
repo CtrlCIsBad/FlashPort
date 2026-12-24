@@ -84,6 +84,19 @@ final class DestinationVolumeInspectionServiceTests: XCTestCase {
         XCTAssertEqual(try inspect(.init()).filesystemKind, .unknown)
     }
 
+    func testGenericFATPreservesReportedFileSizeLimit() throws {
+        let metadata = try inspect(.init(
+            filesystemType: "msdos",
+            maximumFileSize: 4_294_967_295))
+
+        XCTAssertEqual(metadata.filesystemKind, .fat)
+        XCTAssertEqual(metadata.reportedMaximumFileSize, 4_294_967_295)
+        XCTAssertNil(metadata.derivedMaximumFileSize)
+        XCTAssertEqual(metadata.effectiveMaximumFileSize, 4_294_967_295)
+        XCTAssertEqual(metadata.effectiveMaximumFileSizeProvenance, .reported)
+        XCTAssertNil(metadata.verifiedBootVisibleLabel)
+    }
+
     func testCombinedFilesystemDescriptionsAndConflictingMetadata() throws {
         XCTAssertEqual(try inspect(.init(filesystemType: "msdos", formatDescription: "FAT")).filesystemKind, .fat)
         XCTAssertEqual(try inspect(.init(filesystemType: "msdos", formatDescription: "MS-DOS (FAT32)")).filesystemKind, .fat32)

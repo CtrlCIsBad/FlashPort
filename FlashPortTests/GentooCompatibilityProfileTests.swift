@@ -189,6 +189,48 @@ final class GentooCompatibilityProfileTests: XCTestCase {
         XCTAssertTrue(conflictPlan.proposals.isEmpty)
     }
 
+    func testGenericFATAllowsConditionalGentooLabelProposals() {
+        let boot = analysis(labelDependencies())
+        let destination = destination(label: nil, filesystem: "msdos")
+            .confirmingBootVisibleLabel("TEST")
+
+        XCTAssertEqual(destination.filesystemKind, .fat)
+
+        let plan = GentooCompatibilityProfile.evaluate(
+            genericPlan: genericPlan(boot, destination: destination),
+            osIdentification: os(), bootConfiguration: boot,
+            destination: destination)
+
+        XCTAssertEqual(plan.outcome, .correctionProposalsAvailable)
+        XCTAssertEqual(plan.proposals.count, 2)
+        XCTAssertTrue(plan.proposals.allSatisfy {
+            $0.destinationLabelProvenance == .userConfirmed
+        })
+        XCTAssertTrue(plan.requiredActions.contains {
+            $0.kind == .verifyDestinationLabel
+        })
+        XCTAssertFalse(plan.successfulBootGuaranteed)
+    }
+
+    func testGenericFATRejectsOverlongDestinationLabel() {
+        let boot = analysis(labelDependencies())
+        let destination = destination(
+            label: "LABEL-TOO-LONG", filesystem: "msdos")
+
+        XCTAssertEqual(destination.filesystemKind, .fat)
+
+        let plan = GentooCompatibilityProfile.evaluate(
+            genericPlan: genericPlan(boot, destination: destination),
+            osIdentification: os(), bootConfiguration: boot,
+            destination: destination)
+
+        XCTAssertEqual(plan.outcome, .requiredAction)
+        XCTAssertTrue(plan.proposals.isEmpty)
+        XCTAssertTrue(plan.findings.contains {
+            $0.id == "gentoo-fat32-label-invalid"
+        })
+    }
+
     func testFAT32LabelLimitIsEnforcedForProposedDestinationLabel() {
         let boot = analysis(labelDependencies())
         let destination = destination(label: "LABEL-TOO-LONG", filesystem: "FAT32")

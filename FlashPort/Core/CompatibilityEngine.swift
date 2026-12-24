@@ -319,7 +319,7 @@ enum CompatibilityEngine {
         case .fat32, .fat, .exFAT, .ntfs, .apfs, .hfsPlus:
             finding("destination-fs-\(request.destination.filesystemKind.rawValue)", .destinationFilesystem, .information,
                     "Destination filesystem was reported as \(request.destination.filesystemKind.rawValue); this is not a firmware compatibility guarantee.")
-            if request.destination.filesystemKind != .fat32 {
+            if request.destination.filesystemKind != .fat32 && request.destination.filesystemKind != .fat {
                 finding("destination-firmware-fs-unverified", .destinationFilesystem, .warning,
                         "Firmware support for this destination filesystem is implementation-dependent and was not verified.")
                 isComplete = false

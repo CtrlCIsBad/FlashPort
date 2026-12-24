@@ -136,13 +136,13 @@ enum GentooCompatibilityProfile {
                          requiredActions: genericPlan.requiredActions + [unsafeAction], isComplete: false,
                          successfulBootGuaranteed: false)
         }
-        if destination.filesystemKind == .fat32 && (destinationLabel.utf8.count > 11 || !validFATLabel(destinationLabel)) {
+        if (destination.filesystemKind == .fat32 || destination.filesystemKind == .fat) && (destinationLabel.utf8.count > 11 || !validFATLabel(destinationLabel)) {
             findings.append(.init(id: "gentoo-fat32-label-invalid", kind: .destinationFilesystem,
                 disposition: .requiredAction,
-                message: "The destination label cannot be represented as a FAT32 11-character volume label.",
+                message: "The destination label cannot be represented as a FAT 11-byte volume label.",
                 path: nil, expression: nil))
             actions.append(.init(id: "gentoo-fat32-label-invalid", kind: .verifyDestinationLabel,
-                description: "Choose a FAT32-compatible label of at most 11 bytes and independently verify it before relying on a proposal.", path: nil, expression: nil))
+                description: "Choose a FAT-compatible label of at most 11 bytes and independently verify it before relying on a proposal.", path: nil, expression: nil))
             return .init(outcome: .requiredAction, proposals: [], findings: findings, requiredActions: actions,
                          isComplete: false, successfulBootGuaranteed: false)
         }

@@ -127,6 +127,35 @@ final class CompatibilityEngineTests: XCTestCase {
         XCTAssertTrue(plan.findings.contains { $0.kind == .fileSizeLimit })
     }
 
+    func testGenericFATAndExFATFirmwareAssessmentRemainDistinct() {
+        for filesystem in ["FAT32", "msdos", "exFAT"] {
+            let plan = CompatibilityEngine.evaluate(.init(
+                source: source([
+                    .init(path: "EFI/BOOT/BOOTX64.EFI",
+                          kind: .regularFile, logicalSize: 600)
+                ]),
+                elTorito: opticalBIOS,
+                efiCandidates: [efiCandidate()],
+                efiDiscoveryStatus: .success,
+                bootConfiguration: emptyBoot,
+                osIdentification: OSIdentificationResult(
+                    family: .unknown, distribution: .unknown,
+                    version: nil, confidence: .low,
+                    supportingEvidence: [], conflictingEvidence: [],
+                    isComplete: true, issues: []),
+                destination: destination(
+                    filesystem: filesystem,
+                    maximumFile: 4_294_967_295)))
+
+            XCTAssertEqual(plan.findings.contains {
+                $0.id == "destination-firmware-fs-unverified"
+            }, filesystem == "exFAT")
+
+            XCTAssertFalse(plan.successfulBootGuaranteed)
+            XCTAssertFalse(plan.secureBootTrustValidated)
+        }
+    }
+
     func testEffectiveDestinationFileLimitRetainsReportedAndDerivedProvenance() {
         let metadata = DestinationVolumeMetadata(filesystemType: "FAT32", reportedMaximumFileSize: 5_000_000_000)
         XCTAssertEqual(metadata.filesystemKind, .fat32)
