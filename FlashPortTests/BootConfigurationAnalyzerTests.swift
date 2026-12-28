@@ -14,6 +14,167 @@ final class BootConfigurationAnalyzerTests: XCTestCase {
         XCTAssertTrue(result.isPotentialOnly)
     }
 
+    func testActualGentooGrubMenuAndFirmwareBranchesAreAnalyzedCompletely() throws {
+        let result = try analyze([.text(path: "boot/grub/grub.cfg", text: #"""
+            terminal_output gfxterm
+            submenu 'Gentoo LiveCD' {
+              menuentry 'LiveCD' {
+                search --no-floppy -l --set=root 'Gentoo-amd64-20261206'
+                linux /boot/gentoo root=live:CDLABEL=Gentoo-amd64-20261206
+              }
+              menuentry 'Cached' {
+                search --no-floppy -l --set=root 'Gentoo-amd64-20261206'
+                linux /boot/gentoo-cached root=live:CDLABEL=Gentoo-amd64-20261206
+              }
+              menuentry 'Accessibility' {
+                search --no-floppy -l --set=root 'Gentoo-amd64-20261206'
+                linux /boot/gentoo-accessibility root=live:CDLABEL=Gentoo-amd64-20261206 speakup=soft
+              }
+            }
+            submenu 'Firmware tools' {
+              menuentry 'Memtest' {
+                if [ "x$grub_platform" = xpc ]; then
+                  linux16 /boot/memtest.bin
+                fi
+                if [ "x$grub_platform" = xefi ]; then
+                  chainloader "/memtest.efi64"
+                fi
+              }
+            }
+            """#)])
+        XCTAssertTrue(result.isComplete, "\(result.issues.map(\.message))")
+        XCTAssertTrue(result.issues.isEmpty)
+        let labels = result.dependencies.filter { $0.type == .filesystemLabel || $0.type == .liveMediaLabel }
+        XCTAssertEqual(labels.count, 6)
+        XCTAssertEqual(labels.map(\.literalValue), Array(repeating: "Gentoo-amd64-20261206", count: 6))
+        XCTAssertTrue(result.dependencies.contains { $0.type == .kernelPath && $0.literalValue == "/boot/memtest.bin" })
+        XCTAssertTrue(result.dependencies.contains { $0.type == .fileExistence && $0.literalValue == "/memtest.efi64" })
+    }
+
+    func testGentooDecember17Configuration() throws {
+        let result = try analyze([.text(path: "boot/grub/grub.cfg", text: #"""
+            set default=0
+            set gfxpayload=keep
+            set timeout=10
+            insmod all_video
+            insmod png
+            insmod gfxterm
+            terminal_output gfxterm
+            set gfxmode=auto
+            set theme=/boot/grub/themes/gentoo_frosted/theme.txt
+
+            menuentry 'Boot LiveCD (kernel: gentoo)' --class gnu-linux --class os {
+               search --no-floppy --set=root -l Gentoo-amd64-20261217
+               linux /boot/gentoo dokeymap nodhcp root=live:CDLABEL=Gentoo-amd64-20261217 rd.live.dir=/ rd.live.squashimg=image.squashfs cdroot
+               initrd /boot/gentoo.igz
+            }
+
+            menuentry 'Boot LiveCD (kernel: gentoo) (cached)' --class gnu-linux --class os {
+               search --no-floppy --set=root -l Gentoo-amd64-20261217
+               linux /boot/gentoo dokeymap nodhcp root=live:CDLABEL=Gentoo-amd64-20261217 rd.live.dir=/ rd.live.squashimg=image.squashfs cdroot rd.live.ram=1
+              initrd /boot/gentoo.igz
+            }
+
+            menuentry 'Boot LiveCD (kernel: gentoo) (accessibility)' --class gnu-linux --class os {
+              search --no-floppy --set=root -l Gentoo-amd64-20261217
+              linux /boot/gentoo dokeymap nodhcp root=live:CDLABEL=Gentoo-amd64-20261217 rd.live.dir=/ rd.live.squashimg=image.squashfs cdroot dospeakup
+               initrd /boot/gentoo.igz
+            }
+
+            if [ "x$grub_platform" = xpc ]; then
+              menuentry "Memtest86+ 64bit BIOS" {
+                linux "/memtest64.bios"
+              }
+            fi
+            if [ "x$grub_platform" = xefi ]; then
+              menuentry "Memtest86+ 64bit UEFI" {
+                chainloader "/memtest.efi64"
+              }
+            fi
+            """#)])
+
+        XCTAssertTrue(result.isComplete, "\(result.issues.map(\.message))")
+        XCTAssertTrue(result.issues.isEmpty)
+
+        let labels = result.dependencies.filter {
+            $0.type == .filesystemLabel || $0.type == .liveMediaLabel
+        }
+
+        XCTAssertEqual(labels.count, 6)
+        XCTAssertEqual(labels.map(\.literalValue),
+                       Array(repeating: "Gentoo-amd64-20261217", count: 6))
+        XCTAssertEqual(labels.map(\.lineNumber), [12, 13, 18, 19, 24, 25])
+
+        XCTAssertEqual(result.dependencies.filter {
+            $0.type == .initrdPath
+        }.count, 3)
+
+        XCTAssertTrue(result.dependencies.contains {
+            $0.type == .kernelPath && $0.literalValue == "/memtest64.bios"
+        })
+
+        XCTAssertTrue(result.dependencies.contains {
+            $0.type == .fileExistence && $0.literalValue == "/memtest.efi64"
+        })
+    }
+
+    func testGRUBUnsupportedMenuHeadersRemainIncomplete() throws {
+        let headers = [
+            #"menuentry "$dynamic" {"#,
+            "menuentry '' {",
+            "menuentry 'Test' --unknown value {",
+            "menuentry 'Test' --class {"
+        ]
+
+        for header in headers {
+            let result = try analyze([
+                .text(path: "grub.cfg", text: header + "\n}")
+            ])
+            XCTAssertFalse(result.isComplete, header)
+            XCTAssertTrue(result.issues.contains {
+                $0.status == .unsupported
+            }, header)
+        }
+    }
+
+
+    func testGRUBPlatformConditionsMustBeExactAndBalanced() throws {
+        let unclosed = try analyze([.text(path: "grub.cfg", text: #"""
+            if [ "x$grub_platform" = xpc ]; then
+            search -l BIOS
+            """#)])
+        XCTAssertFalse(unclosed.isComplete)
+        XCTAssertEqual(unclosed.issues.last?.status, .malformed)
+
+        let unsupportedExpression = try analyze([.text(path: "grub.cfg", text: #"""
+            if [ "$grub_platform" = xpc ]; then
+            search -l BIOS
+            fi
+            """#)])
+        XCTAssertFalse(unsupportedExpression.isComplete)
+        XCTAssertTrue(unsupportedExpression.issues.contains { $0.status == .unsupported })
+
+        let unmatchedFi = try analyze([.text(path: "grub.cfg", text: "fi")])
+        XCTAssertEqual(unmatchedFi.issues.first?.status, .malformed)
+    }
+
+    func testGRUBChainloaderDynamicAndUnsupportedPathsRemainUnresolved() throws {
+        let dynamic = try analyze([.text(path: "grub.cfg", text: "chainloader \"$memtest\"")])
+        XCTAssertFalse(dynamic.isComplete)
+        XCTAssertEqual(dynamic.dependencies.map(\.type), [.fileExistence])
+        XCTAssertNil(dynamic.dependencies.first?.literalValue)
+        XCTAssertEqual(dynamic.dependencies.first?.resolution, .dynamic)
+
+        let commandSubstitution = try analyze([.text(path: "grub.cfg", text: "chainloader \"$(load_memtest)\"")])
+        XCTAssertFalse(commandSubstitution.isComplete)
+        XCTAssertTrue(commandSubstitution.issues.contains { $0.status == .unsupported })
+        XCTAssertTrue(commandSubstitution.dependencies.isEmpty)
+
+        let traversal = try analyze([.text(path: "grub.cfg", text: "chainloader ../memtest.efi")])
+        XCTAssertFalse(traversal.isComplete)
+        XCTAssertTrue(traversal.issues.contains { $0.status == .unsupported })
+    }
+
     func testExactPrefixesAndDeviceClassification() throws {
         let result = try analyze([.text(path: "grub.cfg", text: """
             linux16 /v root=LABEL=A=B root=live:LABEL=Live root=live:UUID=abc root=PARTUUID=part inst.stage2=hd:LABEL=Install

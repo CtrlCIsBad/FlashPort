@@ -74,7 +74,18 @@ final class ISO9660FilesystemReader {
                               cancellation: cancellation, onEntry: onEntry, expectedParentLBA: nil)
             try validateRelocationRelationships(state)
             if cancellation.isCancelled { throw ISOFilesystemFailure(.cancelled, "ISO filesystem traversal was cancelled.") }
-            return .success(state.entryCount, selection: selection.selection)
+            var finalSelection = selection.selection
+            if state.hasUnpreservedAAIPMetadata {
+                finalSelection = ISO9660FilesystemViewSelection(
+                    view: finalSelection.view,
+                    diagnostics: finalSelection.diagnostics + [
+                        "AAIP ACL and extended-attribute metadata was recognized but is not preserved by this read-only filesystem view."
+                    ],
+                    isDegraded: finalSelection.isDegraded,
+                    extensionIssues: finalSelection.extensionIssues
+                )
+            }
+            return .success(state.entryCount, selection: finalSelection)
         } catch let failure as ISOFilesystemFailure {
             return .failure(failure.status, failure.message)
         } catch {
@@ -250,6 +261,7 @@ final class ISO9660FilesystemReader {
         var relocationLinks: [UInt32: UInt32] = [:]
         var relocatedRecords: [UInt32: UInt64] = [:]
         var resolvedRelocations: [UInt32: UInt64] = [:]
+        var hasUnpreservedAAIPMetadata = false
     }
 
     private struct ParsedRecord {
@@ -363,7 +375,10 @@ final class ISO9660FilesystemReader {
                             skip: rootIndicator ? suspContext.rootSystemUseSkip : suspContext.skip,
                             reader: reader, volume: activeVolume,
                             totalByteCount: totalByteCount, limits: limits,
-                            metadataBytes: &state.metadataBytes, cancellation: cancellation)
+                            metadataBytes: &state.metadataBytes, cancellation: cancellation,
+                            aaipContext: suspContext.aaipContext)
+                        state.hasUnpreservedAAIPMetadata = state.hasUnpreservedAAIPMetadata
+                            || specialAttributes.hasUnpreservedAAIPMetadata
                     }
                     if specialIdentifier == 1, let expectedParentLBA {
                         guard specialAttributes.parentLinkLBA == expectedParentLBA else {
@@ -404,7 +419,9 @@ final class ISO9660FilesystemReader {
                     rr = try ISO9660SUSPParser.parse(systemUse: record.systemUse, skip: suspContext.skip,
                                                      reader: reader, volume: activeVolume, totalByteCount: totalByteCount,
                                                      limits: limits, metadataBytes: &state.metadataBytes,
-                                                     cancellation: cancellation)
+                                                     cancellation: cancellation, aaipContext: suspContext.aaipContext)
+                    state.hasUnpreservedAAIPMetadata = state.hasUnpreservedAAIPMetadata
+                        || rr.hasUnpreservedAAIPMetadata
                 }
                 try validateRockRidgeAttributes(type: type, multiExtent: record.multiExtent, attributes: rr)
                 if rr.isRelocated {

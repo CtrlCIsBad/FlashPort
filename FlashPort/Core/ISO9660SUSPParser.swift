@@ -5,6 +5,26 @@ struct ISO9660SUSPContext {
     let skip: Int
     let rootSystemUseSkip: Int
     let isRockRidge: Bool
+    let aaipContext: ISO9660AAIPContext
+    let hasUnpreservedAAIPMetadata: Bool
+
+    init(isPresent: Bool, skip: Int, rootSystemUseSkip: Int, isRockRidge: Bool,
+         aaipContext: ISO9660AAIPContext = .disabled,
+         hasUnpreservedAAIPMetadata: Bool = false) {
+        self.isPresent = isPresent
+        self.skip = skip
+        self.rootSystemUseSkip = rootSystemUseSkip
+        self.isRockRidge = isRockRidge
+        self.aaipContext = aaipContext
+        self.hasUnpreservedAAIPMetadata = hasUnpreservedAAIPMetadata
+    }
+}
+
+enum ISO9660AAIPContext {
+    case disabled
+    case susp110Compatibility(extensionSequenceCount: Int)
+    case announced(sequenceNumber: UInt8, extensionSequenceCount: Int)
+    case rootIdentification
 }
 
 struct ISO9660RockRidgeAttributes {
@@ -18,6 +38,7 @@ struct ISO9660RockRidgeAttributes {
     var isRelocated: Bool = false
     var rockRidgeFlags: UInt8?
     var extensionIdentifiers = Set<String>()
+    var hasUnpreservedAAIPMetadata = false
 }
 
 /// Bounded reader for SUSP system-use data and CE continuation areas.
@@ -44,15 +65,33 @@ enum ISO9660SUSPParser {
         try parseEntries(
             Array(systemUse.dropFirst(spOffset + 7)), depth: 0, reader: reader, volume: volume,
             totalByteCount: totalByteCount, limits: limits, metadataBytes: &metadataBytes,
-            cancellation: cancellation, state: &state, entries: &entries
+            cancellation: cancellation, state: &state, entries: &entries,
+            aaipContext: .rootIdentification
         )
         let attributes = try finish(entries)
+        let aaipSequence = entries.extensionIdentifiersOrdered.firstIndex(of: "AAIP_0200")
+            .flatMap { UInt8(exactly: $0) }
+        let isRockRidge = attributes.extensionIdentifiers.contains("RRIP_1991A")
+            || attributes.extensionIdentifiers.contains("IEEE_P1282")
+        // SUSP 1.10 compatibility mode has no AAIP ER/ES announcement. AL is
+        // nevertheless defined there when it accompanies a Rock Ridge view.
+        guard entries.extensionIdentifiersOrdered.count <= Int(UInt8.max) + 1 else {
+            throw ISOFilesystemFailure(.unsupported, "SUSP extension sequence count exceeds the supported range.")
+        }
+        if aaipSequence != nil && !isRockRidge {
+            throw ISOFilesystemFailure(.malformed, "AAIP was announced without a Rock Ridge extension.")
+        }
+        let extensionSequenceCount = entries.extensionIdentifiersOrdered.count
+        let aaipContext: ISO9660AAIPContext = aaipSequence.map {
+            .announced(sequenceNumber: $0, extensionSequenceCount: extensionSequenceCount)
+        } ?? (isRockRidge ? .susp110Compatibility(extensionSequenceCount: extensionSequenceCount) : .disabled)
         return ISO9660SUSPContext(
             isPresent: true,
             skip: skip,
             rootSystemUseSkip: spOffset + 7,
-            isRockRidge: attributes.extensionIdentifiers.contains("RRIP_1991A")
-                || attributes.extensionIdentifiers.contains("IEEE_P1282")
+            isRockRidge: isRockRidge,
+            aaipContext: aaipContext,
+            hasUnpreservedAAIPMetadata: attributes.hasUnpreservedAAIPMetadata
         )
     }
 
@@ -60,7 +99,8 @@ enum ISO9660SUSPParser {
         systemUse: [UInt8], skip: Int, allowSP: Bool = false,
         reader: ByteChunkReading, volume: ISO9660PrimaryVolumeDescriptor,
         totalByteCount: UInt64, limits: ISOFilesystemLimits, metadataBytes: inout UInt64,
-        cancellation: InspectionCancellationToken
+        cancellation: InspectionCancellationToken,
+        aaipContext: ISO9660AAIPContext = .disabled
     ) throws -> ISO9660RockRidgeAttributes {
         guard skip >= 0 else { throw ISOFilesystemFailure(.malformed, "SUSP skip value is negative.") }
         if skip >= systemUse.count { return ISO9660RockRidgeAttributes() }
@@ -69,7 +109,8 @@ enum ISO9660SUSPParser {
         try parseEntries(
             Array(systemUse.dropFirst(skip)), depth: 0, allowSP: allowSP, reader: reader,
             volume: volume, totalByteCount: totalByteCount, limits: limits,
-            metadataBytes: &metadataBytes, cancellation: cancellation, state: &state, entries: &entries
+            metadataBytes: &metadataBytes, cancellation: cancellation, state: &state, entries: &entries,
+            aaipContext: aaipContext
         )
         return try finish(entries)
     }
@@ -88,6 +129,14 @@ enum ISO9660SUSPParser {
         var slStarted = false
         var slContinues = false
         var slAbsolute = false
+        var extensionIdentifiersOrdered: [String] = []
+        var extensionSequenceNumber: UInt8?
+        var aaipListStarted = false
+        var aaipListFinished = false
+        var aaipListContinues = false
+        var aaipPayload: [UInt8] = []
+        var aaipSawUnannouncedRootEntry = false
+        var sawExtensionSequenceEntry = false
     }
 
     private static func parseEntries(
@@ -95,7 +144,7 @@ enum ISO9660SUSPParser {
         reader: ByteChunkReading, volume: ISO9660PrimaryVolumeDescriptor,
         totalByteCount: UInt64, limits: ISOFilesystemLimits, metadataBytes: inout UInt64,
         cancellation: InspectionCancellationToken, state: inout ContinuationState,
-        entries: inout EntryState
+        entries: inout EntryState, aaipContext: ISO9660AAIPContext
     ) throws {
         guard depth <= limits.maximumSUSPContinuationDepth else {
             throw ISOFilesystemFailure(.unsupported, "SUSP continuation depth limit exceeded.")
@@ -124,6 +173,9 @@ enum ISO9660SUSPParser {
             if entries.slContinues && signature != "SL" && signature != "CE" {
                 throw ISOFilesystemFailure(.malformed, "Rock Ridge SL continuation is interrupted by another SUSP entry.")
             }
+            if entries.aaipListContinues && signature != "AL" && signature != "CE" {
+                throw ISOFilesystemFailure(.malformed, "AAIP AL continuation is interrupted by another SUSP entry.")
+            }
             let entry = Array(bytes[cursor..<(cursor + length)])
             switch signature {
             case "SP":
@@ -139,6 +191,72 @@ enum ISO9660SUSPParser {
                 let id = String(bytes: entry[8..<(8 + idLength)], encoding: .ascii)
                 guard let id, !id.isEmpty else { throw ISOFilesystemFailure(.malformed, "SUSP ER extension identifier is invalid.") }
                 entries.attributes.extensionIdentifiers.insert(id)
+                entries.extensionIdentifiersOrdered.append(id)
+            case "ES":
+                guard length == 5 else {
+                    throw ISOFilesystemFailure(.malformed, "SUSP ES entry has an invalid length.")
+                }
+                let extensionCount: Int
+                switch aaipContext {
+                case .disabled:
+                    throw ISOFilesystemFailure(.unsupported, "SUSP ES appears without a supported extension context.")
+                case .susp110Compatibility(let count), .announced(_, let count):
+                    extensionCount = count
+                case .rootIdentification:
+                    guard entries.extensionIdentifiersOrdered.count <= Int(UInt8.max) + 1 else {
+                        throw ISOFilesystemFailure(.unsupported, "SUSP extension sequence count exceeds the supported range.")
+                    }
+                    extensionCount = entries.extensionIdentifiersOrdered.count
+                }
+                // SUSP assigns ES numbers in ER order starting at zero.
+                guard Int(entry[4]) < extensionCount else {
+                    throw ISOFilesystemFailure(.malformed, "SUSP ES refers to an extension sequence that was not announced.")
+                }
+                entries.extensionSequenceNumber = entry[4]
+                entries.sawExtensionSequenceEntry = true
+            case "AL":
+                guard length >= 6 else { throw ISOFilesystemFailure(.malformed, "AAIP AL entry has no component-area byte.") }
+                guard !entries.aaipListFinished else {
+                    throw ISOFilesystemFailure(.malformed, "AAIP AL data appears after its list was terminated.")
+                }
+                let allowed: Bool
+                switch aaipContext {
+                case .disabled:
+                    allowed = false
+                case .susp110Compatibility(_):
+                    allowed = entries.extensionSequenceNumber == nil
+                    if allowed { entries.aaipSawUnannouncedRootEntry = true }
+                case .announced(let sequenceNumber, _):
+                    allowed = entries.extensionSequenceNumber == sequenceNumber
+                case .rootIdentification:
+                    if let aaipIndex = entries.extensionIdentifiersOrdered.firstIndex(of: "AAIP_0200"),
+                       let sequenceNumber = UInt8(exactly: aaipIndex) {
+                        allowed = entries.extensionSequenceNumber == sequenceNumber
+                    } else {
+                        // Legacy SUSP 1.10 images omit ER and ES for AAIP.
+                        allowed = entries.extensionSequenceNumber == nil
+                        if allowed { entries.aaipSawUnannouncedRootEntry = true }
+                    }
+                }
+                guard allowed else {
+                    throw ISOFilesystemFailure(.unsupported, "AAIP AL entry is not selected by a supported AAIP extension sequence.")
+                }
+                let flags = entry[4]
+                guard flags & 0xfe == 0 else {
+                    throw ISOFilesystemFailure(.unsupported, "AAIP AL entry uses unsupported flags.")
+                }
+                entries.aaipListStarted = true
+                let (newPayloadCount, payloadOverflow) = entries.aaipPayload.count.addingReportingOverflow(length - 5)
+                guard !payloadOverflow, UInt64(newPayloadCount) <= limits.maximumMetadataBytes else {
+                    throw ISOFilesystemFailure(.unsupported, "AAIP logical payload exceeds the metadata byte limit.")
+                }
+                entries.aaipPayload.append(contentsOf: entry[5..<length])
+                entries.aaipListContinues = flags & 0x01 != 0
+                if !entries.aaipListContinues {
+                    try validateAAIPPayload(entries.aaipPayload, limits: limits, cancellation: cancellation)
+                    entries.aaipListFinished = true
+                    entries.attributes.hasUnpreservedAAIPMetadata = true
+                }
             case "RR":
                 guard length == 5, entries.attributes.rockRidgeFlags == nil else {
                     throw ISOFilesystemFailure(.malformed, "Rock Ridge RR marker has an invalid length or is duplicated.")
@@ -174,7 +292,8 @@ enum ISO9660SUSPParser {
                 )
                 try parseEntries(continuation, depth: depth + 1, reader: reader, volume: volume,
                                  totalByteCount: totalByteCount, limits: limits, metadataBytes: &metadataBytes,
-                                 cancellation: cancellation, state: &state, entries: &entries)
+                                 cancellation: cancellation, state: &state, entries: &entries,
+                                 aaipContext: aaipContext)
             case "ST":
                 guard length == 4 else { throw ISOFilesystemFailure(.malformed, "SUSP ST entry must be four bytes.") }
                 cursor += length
@@ -299,6 +418,13 @@ enum ISO9660SUSPParser {
         let slContinues = state.slContinues, slAbsolute = state.slAbsolute
         var result = state.attributes
         if nmContinues { throw ISOFilesystemFailure(.incomplete, "Rock Ridge NM name continuation is incomplete.") }
+        if state.aaipSawUnannouncedRootEntry,
+           (state.attributes.extensionIdentifiers.contains("AAIP_0200") || state.sawExtensionSequenceEntry) {
+            throw ISOFilesystemFailure(.malformed, "Announced AAIP metadata is missing its matching SUSP ES sequence selection.")
+        }
+        if state.aaipListContinues {
+            throw ISOFilesystemFailure(.incomplete, "AAIP AL metadata continuation is incomplete.")
+        }
         if nmStarted {
             guard let name = String(bytes: nmBuffer, encoding: .utf8) else {
                 throw ISOFilesystemFailure(.malformed, "Rock Ridge NM name is invalid UTF-8.")
@@ -317,7 +443,52 @@ enum ISO9660SUSPParser {
         if !slComponents.isEmpty || slAbsolute {
             result.symbolicLinkTarget = (slAbsolute ? "/" : "") + slComponents.joined(separator: "/")
         }
+        if state.aaipListStarted && !state.aaipListFinished {
+            throw ISOFilesystemFailure(.incomplete, "AAIP AL metadata list has no terminating entry.")
+        }
         return result
+    }
+
+    private static func validateAAIPPayload(_ payload: [UInt8], limits: ISOFilesystemLimits,
+                                            cancellation: InspectionCancellationToken) throws {
+        var cursor = 0
+        var componentCount = 0
+        var componentRecordCount = 0
+        var componentContinues = false
+        while cursor < payload.count {
+            if cancellation.isCancelled {
+                throw ISOFilesystemFailure(.cancelled, "AAIP payload validation was cancelled.")
+            }
+            guard cursor + 2 <= payload.count else {
+                throw ISOFilesystemFailure(.incomplete, "AAIP logical payload ends inside a component header.")
+            }
+            componentRecordCount += 1
+            guard componentRecordCount <= limits.maximumEntryCount else {
+                throw ISOFilesystemFailure(.unsupported, "AAIP component record limit exceeded.")
+            }
+            let flags = payload[cursor]
+            let componentLength = Int(payload[cursor + 1])
+            cursor += 2
+            guard flags & 0xfe == 0 else {
+                throw ISOFilesystemFailure(.unsupported, "AAIP component uses unsupported flags.")
+            }
+            guard componentLength <= payload.count - cursor else {
+                throw ISOFilesystemFailure(.incomplete, "AAIP logical payload ends inside a component value.")
+            }
+            let isName = componentCount % 2 == 0
+            if isName && payload[cursor..<(cursor + componentLength)].contains(0) {
+                throw ISOFilesystemFailure(.malformed, "AAIP attribute names cannot contain NUL bytes.")
+            }
+            cursor += componentLength
+            componentContinues = flags & 0x01 != 0
+            if !componentContinues { componentCount += 1 }
+        }
+        guard !componentContinues else {
+            throw ISOFilesystemFailure(.incomplete, "AAIP logical payload ends during a continued component.")
+        }
+        guard componentCount > 0, componentCount % 2 == 0 else {
+            throw ISOFilesystemFailure(.malformed, "AAIP AL list must contain complete name/value pairs.")
+        }
     }
 
     private static func readContinuation(

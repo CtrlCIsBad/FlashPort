@@ -105,7 +105,8 @@ final class GentooCompatibilityProfileTests: XCTestCase {
         XCTAssertEqual(plan.proposals.count, 2)
         XCTAssertTrue(plan.proposals.allSatisfy { $0.destinationLabelProvenance == .userConfirmed })
         XCTAssertTrue(plan.proposals.allSatisfy { $0.targetDestinationLabel == "TEST" && $0.verifiedDestinationLabel == nil })
-        XCTAssertTrue(plan.requiredActions.contains { $0.kind == .verifyDestinationLabel })
+        XCTAssertEqual(plan.requiredActions.filter { $0.kind == .verifyDestinationLabel }.map(\.id),
+                       ["verify-boot-label-\(sourceLabel)"])
         XCTAssertTrue(plan.requiredActions.contains { $0.id == "unrelated-capacity-review" })
         XCTAssertFalse(plan.isComplete)
         XCTAssertFalse(plan.successfulBootGuaranteed)
@@ -161,7 +162,8 @@ final class GentooCompatibilityProfileTests: XCTestCase {
             osIdentification: os(), bootConfiguration: boot, destination: destination)
         XCTAssertEqual(plan.outcome, .requiredAction)
         XCTAssertTrue(plan.proposals.isEmpty)
-        XCTAssertTrue(plan.requiredActions.contains { $0.kind == .verifyDestinationLabel })
+        XCTAssertEqual(plan.requiredActions.filter { $0.kind == .verifyDestinationLabel }.map(\.id),
+                       ["verify-boot-label-\(sourceLabel)"])
         XCTAssertTrue(plan.findings.contains { $0.id == "gentoo-destination-label-unverified" })
     }
 
@@ -319,6 +321,152 @@ final class GentooCompatibilityProfileTests: XCTestCase {
         XCTAssertEqual(result.proposals.filter { $0.dependencyKind == .kernelLiveCDLabel }.count, 3)
         XCTAssertTrue(dependencies[0].originalExpression.contains("rd.live.ram=1"))
         XCTAssertTrue(dependencies[2].originalExpression.contains("speakup.synth=soft"))
+    }
+
+    func testSixGentooOccurrencesKeepEvidenceAndProposalsWithOneVerification() {
+        let dependencies = [12, 18, 24].flatMap { line in
+            [
+                dependency(path: "boot/grub/grub.cfg", line: line,
+                    expression: "search --no-floppy --set=root -l \(sourceLabel)",
+                    type: .filesystemLabel, value: sourceLabel),
+                dependency(path: "boot/grub/grub.cfg", line: line + 1,
+                    expression: "linux /boot/gentoo root=live:CDLABEL=\(sourceLabel) quiet",
+                    type: .liveMediaLabel, value: sourceLabel)
+            ]
+        }
+        let boot = analysis(dependencies)
+        let unverified = DestinationVolumeMetadata(filesystemType: "FAT32",
+            availableCapacity: 10_000, isReadOnly: false, isInternal: nil, isLocal: true,
+            isVolumeRoot: true, supportsCaseSensitiveNames: true, providerStatus: .notConfirmedUbiquitous)
+        let metadata = unverified.confirmingBootVisibleLabel("TEST")
+        for destination in [unverified, metadata] {
+            let generic = genericPlan(boot, destination: destination)
+            let plan = GentooCompatibilityProfile.evaluate(genericPlan: generic, osIdentification: os(),
+                bootConfiguration: boot, destination: destination)
+            let expectedID = "verify-boot-label-\(sourceLabel)"
+            XCTAssertEqual(generic.requiredActions.filter { $0.kind == .verifyDestinationLabel }.map(\.id), [expectedID])
+            XCTAssertEqual(plan.requiredActions.filter { $0.kind == .verifyDestinationLabel }.map(\.id), [expectedID])
+            let evidence = generic.findings.filter { $0.id.hasPrefix("dependency-") }
+            XCTAssertEqual(evidence.count, 6)
+            XCTAssertEqual(plan.findings.filter { $0.id.hasPrefix("dependency-") }, evidence)
+            XCTAssertEqual(generic.requiredActions.filter { $0.id == "verify-external-destination" }.count, 1)
+            XCTAssertEqual(plan.requiredActions.filter { $0.id == "verify-external-destination" }.count, 1)
+            XCTAssertFalse(plan.isComplete)
+            XCTAssertFalse(plan.successfulBootGuaranteed)
+            if destination.userConfirmedBootVisibleLabel == nil {
+                XCTAssertEqual(plan.outcome, .requiredAction)
+                XCTAssertTrue(plan.proposals.isEmpty)
+            } else {
+                XCTAssertEqual(plan.outcome, .correctionProposalsAvailable)
+                XCTAssertEqual(plan.proposals.count, 6)
+                XCTAssertEqual(Set(plan.proposals.map { "\($0.path):\($0.lineNumber)" }),
+                               Set(dependencies.map { "\($0.sourcePath):\($0.lineNumber)" }))
+                XCTAssertTrue(plan.proposals.allSatisfy {
+                    $0.destinationLabelProvenance == .userConfirmed &&
+                    $0.targetDestinationLabel == "TEST" && $0.verifiedDestinationLabel == nil
+                })
+                XCTAssertEqual(plan.requiredActions.filter { $0.kind == .updateRecognizedBootDependency }.count, 1)
+            }
+        }
+    }
+
+    func testDistinctUnrecognizedLabelRequirementAndConflictingGentooLabelsStayActionable() {
+        let other = dependency(path: "other.cfg", line: 8, expression: "boot=LABEL=OTHER",
+            type: .bootLabel, value: "OTHER")
+        let metadata = destination(label: nil).confirmingBootVisibleLabel("TEST")
+        let boot = analysis(labelDependencies() + [other])
+        let result = GentooCompatibilityProfile.evaluate(genericPlan: genericPlan(boot, destination: metadata),
+            osIdentification: os(), bootConfiguration: boot, destination: metadata)
+        XCTAssertEqual(result.proposals.count, 2)
+        XCTAssertEqual(result.requiredActions.filter { $0.kind == .verifyDestinationLabel }.map(\.id),
+                       ["verify-boot-label-\(sourceLabel)", "verify-boot-label-OTHER"])
+
+        let conflicting = dependency(path: "grub.cfg", line: 21, expression: "search -l OTHER",
+            type: .filesystemLabel, value: "OTHER")
+        let conflictBoot = analysis(labelDependencies() + [conflicting])
+        let conflict = GentooCompatibilityProfile.evaluate(genericPlan: genericPlan(conflictBoot, destination: metadata),
+            osIdentification: os(), bootConfiguration: conflictBoot, destination: metadata)
+        XCTAssertEqual(conflict.outcome, .requiredAction)
+        XCTAssertTrue(conflict.proposals.isEmpty)
+        XCTAssertEqual(conflict.requiredActions.filter { $0.kind == .verifyDestinationLabel }.map(\.id),
+                       ["verify-boot-label-\(sourceLabel)", "verify-boot-label-OTHER"])
+        XCTAssertTrue(conflict.requiredActions.contains { $0.id == "gentoo-label-unresolved" })
+    }
+
+    func testUnrelatedVerificationDoesNotSuppressGentooVerificationFallback() {
+        let boot = analysis(labelDependencies())
+        let unverified = destination(label: nil)
+        let other = CompatibilityRequiredAction(id: "unrelated-label-safety", kind: .verifyDestinationLabel,
+            description: "Retain an unrelated label requirement.", path: nil, expression: nil)
+        for metadata in [unverified, unverified.confirmingBootVisibleLabel("TEST"),
+                         unverified.confirmingBootVisibleLabel("TEST!"),
+                         unverified.confirmingBootVisibleLabel("LABEL-TOO-LONG")] {
+            let base = genericPlan(boot, destination: metadata)
+            let partial = CompatibilityPlan(outcome: base.outcome, requiredStorageBytes: base.requiredStorageBytes,
+                findings: base.findings, requiredActions: base.requiredActions.filter {
+                    $0.id != "verify-boot-label-\(sourceLabel)"
+                } + [other], bootEvidence: base.bootEvidence, isComplete: false,
+                successfulBootGuaranteed: false, secureBootTrustValidated: false)
+            let result = GentooCompatibilityProfile.evaluate(genericPlan: partial, osIdentification: os(),
+                bootConfiguration: boot, destination: metadata)
+            XCTAssertEqual(result.requiredActions.filter { $0.id == "verify-boot-label-\(sourceLabel)" }.count, 1)
+            XCTAssertTrue(result.requiredActions.contains(other))
+            XCTAssertFalse(result.isComplete)
+            if metadata.userConfirmedBootVisibleLabel == "TEST!" {
+                XCTAssertTrue(result.proposals.isEmpty)
+                XCTAssertTrue(result.requiredActions.contains { $0.id == "gentoo-destination-label-unsafe" })
+            } else if metadata.userConfirmedBootVisibleLabel == "LABEL-TOO-LONG" {
+                XCTAssertTrue(result.proposals.isEmpty)
+                XCTAssertTrue(result.requiredActions.contains { $0.id == "gentoo-fat32-label-invalid" })
+            }
+        }
+    }
+
+    func testVerifiedGentooProposalsRemoveOnlyCoveredMismatchActions() {
+        let relevant = labelDependencies()
+        let unrelated = [
+            dependency(path: "other.cfg", line: 3, expression: "boot=LABEL=\(sourceLabel)",
+                       type: .bootLabel, value: sourceLabel),
+            dependency(path: "other.cfg", line: 4, expression: "inst.stage2=hd:LABEL=OTHER",
+                       type: .stage2Label, value: "OTHER"),
+            dependency(path: "grub.cfg", line: 5, expression: "chainloader /missing.efi",
+                       type: .fileExistence, value: "/missing.efi")
+        ]
+        let boot = analysis(relevant + unrelated)
+        let metadata = destination(label: "TEST")
+        let generic = genericPlan(boot, destination: metadata)
+        let result = GentooCompatibilityProfile.evaluate(genericPlan: generic, osIdentification: os(),
+            bootConfiguration: boot, destination: metadata)
+
+        XCTAssertEqual(result.outcome, .correctionProposalsAvailable)
+        XCTAssertEqual(result.proposals.count, 2)
+        XCTAssertTrue(result.proposals.allSatisfy { $0.verifiedDestinationLabel == "TEST" })
+        let correctedIDs = Set(relevant.map {
+            "dependency-\($0.sourcePath)-\($0.lineNumber)-\($0.type.rawValue)-\($0.literalValue ?? "")"
+        })
+        XCTAssertEqual(generic.requiredActions.filter { correctedIDs.contains($0.id) }.count, 2)
+        XCTAssertTrue(result.requiredActions.allSatisfy { !correctedIDs.contains($0.id) })
+        for action in generic.requiredActions where !correctedIDs.contains(action.id) {
+            XCTAssertTrue(result.requiredActions.contains(action))
+        }
+        XCTAssertEqual(result.requiredActions.filter { $0.kind == .resolveBootDependency }.count, 3)
+        XCTAssertTrue(result.requiredActions.allSatisfy { $0.kind != .verifyDestinationLabel })
+        XCTAssertEqual(result.requiredActions.filter { $0.kind == .updateRecognizedBootDependency }.count, 1)
+        XCTAssertFalse(result.successfulBootGuaranteed)
+    }
+
+    func testMatchingUserConfirmedLabelStillRequiresIndependentVerification() {
+        let boot = analysis(labelDependencies())
+        let metadata = destination(label: nil, filesystem: "exFAT").confirmingBootVisibleLabel(sourceLabel)
+        let result = GentooCompatibilityProfile.evaluate(genericPlan: genericPlan(boot, destination: metadata),
+            osIdentification: os(), bootConfiguration: boot, destination: metadata)
+
+        XCTAssertEqual(result.outcome, .matchingLabels)
+        XCTAssertTrue(result.proposals.isEmpty)
+        XCTAssertEqual(result.requiredActions.filter { $0.kind == .verifyDestinationLabel }.map(\.id),
+                       ["verify-boot-label-\(sourceLabel)"])
+        XCTAssertFalse(result.isComplete)
+        XCTAssertFalse(result.successfulBootGuaranteed)
     }
 
     func testCancellationPropagatesWithoutProducingProposals() {

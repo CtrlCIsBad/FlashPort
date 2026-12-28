@@ -194,6 +194,80 @@ final class CompatibilityEngineTests: XCTestCase {
         XCTAssertNotEqual(plan.outcome, .adaptableCandidate)
     }
 
+    func testRepeatedUnverifiedLabelRequirementsShareActionsButKeepIndividualFindings() {
+        let requiredLabel = "Gentoo-amd64-20261217"
+        let dependencies = (0..<3).flatMap { index -> [BootConfigurationDependency] in
+            [
+                .init(sourcePath: "boot/grub/grub.cfg", lineNumber: index * 2 + 1,
+                      originalExpression: "search -l \(requiredLabel)", type: .filesystemLabel,
+                      literalValue: requiredLabel, resolution: .literal),
+                .init(sourcePath: "boot/grub/grub.cfg", lineNumber: index * 2 + 2,
+                      originalExpression: "linux /boot/gentoo root=live:CDLABEL=\(requiredLabel)",
+                      type: .liveMediaLabel, literalValue: requiredLabel, resolution: .literal)
+            ]
+        } + [
+            .init(sourcePath: "other.cfg", lineNumber: 1, originalExpression: "boot=LABEL=Other",
+                  type: .bootLabel, literalValue: "Other", resolution: .literal),
+            .init(sourcePath: "other.cfg", lineNumber: 2, originalExpression: "inst.stage2=hd:LABEL=other",
+                  type: .stage2Label, literalValue: "other", resolution: .literal),
+            .init(sourcePath: "other.cfg", lineNumber: 3, originalExpression: "search -l $label",
+                  type: .filesystemLabel, literalValue: nil, resolution: .dynamic)
+        ]
+        let boot = BootConfigurationAnalysis(dependencies: dependencies, issues: [],
+            filesScanned: 2, bytesRead: 300, limitsExceeded: [], isPotentialOnly: true, isComplete: false)
+        let metadata = DestinationVolumeMetadata(filesystemType: "FAT32", volumeName: requiredLabel,
+            availableCapacity: 10_000, isReadOnly: false, isVolumeRoot: true,
+            supportsCaseSensitiveNames: true, providerStatus: .notConfirmedUbiquitous)
+            .confirmingBootVisibleLabel("TEST")
+        let plan = CompatibilityEngine.evaluate(.init(source: source([]), bootConfiguration: boot,
+            destination: metadata))
+
+        let verification = plan.requiredActions.filter { $0.kind == .verifyDestinationLabel }
+        XCTAssertEqual(verification.map(\.id), ["verify-boot-label-\(requiredLabel)",
+            "verify-boot-label-Other", "verify-boot-label-other"])
+        XCTAssertTrue(verification.allSatisfy { $0.path == nil && $0.expression == nil })
+        XCTAssertTrue(verification.first?.description.contains(requiredLabel) == true)
+        let evidence = plan.findings.filter { $0.id.hasPrefix("dependency-") }
+        XCTAssertEqual(evidence.count, dependencies.count)
+        for dependency in dependencies {
+            let id = "dependency-\(dependency.sourcePath)-\(dependency.lineNumber)-\(dependency.type.rawValue)-\(dependency.literalValue ?? String(describing: dependency.resolution))"
+            XCTAssertTrue(evidence.contains {
+                $0.id == id && $0.path == dependency.sourcePath &&
+                $0.expression == dependency.originalExpression && $0.disposition == .requiredAction
+            })
+        }
+        XCTAssertTrue(plan.requiredActions.contains { $0.id == "verify-external-destination" })
+        XCTAssertTrue(plan.requiredActions.contains {
+            $0.kind == .resolveBootDependency && $0.expression == "search -l $label"
+        })
+        XCTAssertNil(metadata.verifiedBootVisibleLabel)
+        XCTAssertEqual(plan.outcome, .actionRequired)
+        XCTAssertFalse(plan.isComplete)
+        XCTAssertFalse(plan.successfulBootGuaranteed)
+    }
+
+    func testVerifiedLabelMismatchActionsAndFATSafetyRemainSeparate() {
+        let dependencies: [BootConfigurationDependency] = [
+            .init(sourcePath: "grub.cfg", lineNumber: 1, originalExpression: "search -l LIVE",
+                  type: .filesystemLabel, literalValue: "LIVE", resolution: .literal),
+            .init(sourcePath: "grub.cfg", lineNumber: 2, originalExpression: "linux /kernel root=live:CDLABEL=LIVE",
+                  type: .liveMediaLabel, literalValue: "LIVE", resolution: .literal)
+        ]
+        let boot = BootConfigurationAnalysis(dependencies: dependencies, issues: [], filesScanned: 1,
+            bytesRead: 100, limitsExceeded: [], isPotentialOnly: true, isComplete: true)
+        let plan = CompatibilityEngine.evaluate(.init(source: source([]), bootConfiguration: boot,
+            destination: destination(label: "LABEL-TOO-LONG")))
+
+        XCTAssertEqual(plan.requiredActions.filter { $0.kind == .verifyDestinationLabel }.map(\.id),
+                       ["fat32-label-too-long"])
+        XCTAssertEqual(plan.requiredActions.filter { $0.kind == .resolveBootDependency }.map(\.id),
+                       ["dependency-grub.cfg-1-filesystemLabel-LIVE",
+                        "dependency-grub.cfg-2-liveMediaLabel-LIVE"])
+        XCTAssertEqual(plan.findings.filter { $0.id.hasPrefix("dependency-") }.count, 2)
+        XCTAssertEqual(plan.outcome, .actionRequired)
+        XCTAssertFalse(plan.successfulBootGuaranteed)
+    }
+
     func testArchitectureMismatchAndCaseInsensitivePathCollisionAreActionable() {
         let plan = CompatibilityEngine.evaluate(.init(source: source([
             .init(path: "EFI/BOOT/BOOTX64.EFI", kind: .regularFile, logicalSize: 10),

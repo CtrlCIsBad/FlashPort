@@ -7,6 +7,7 @@ enum BootConfigurationAnalyzer {
     static let lineLimit = 16 * 1024
 
     private enum Format: Equatable { case grub, syslinux, bls }
+    private enum GrubBlock: Equatable { case menuentry, platformConditional }
     private struct Source {
         let path: String
         let size: UInt64
@@ -221,6 +222,7 @@ enum BootConfigurationAnalyzer {
         var logical = LogicalLine()
         var startLine = 1
         var continued = false
+        var grubBlocks: [GrubBlock] = []
         for (index, physical) in physicalLines.enumerated() {
             if cancellation.isCancelled { return false }
             if !continued { startLine = index + 1 }
@@ -233,7 +235,49 @@ enum BootConfigurationAnalyzer {
                 issues.append(.init(path: source, status: .malformed, message: "Line \(startLine): unterminated quote or NUL character."))
             } else if !logical.words.isEmpty {
                 let context = LineContext(source: source, number: startLine, expression: logical.raw, ambiguous: ambiguous)
-                if logical.unsupported || !parseLine(logical.words, format: format, context: context, into: &dependencies) {
+                var handled = false
+                var controlStatus: ISOFilesystemReadStatus?
+                if format == .grub {
+                    let command = logical.words[0].value
+                    if isSupportedPlatformConditional(logical.raw) {
+                        grubBlocks.append(.platformConditional)
+                        handled = true
+                    } else if command == "if" {
+                        handled = true
+                        controlStatus = .unsupported
+                    } else if command == "fi" {
+                        handled = true
+                        if logical.words.count == 1, !logical.unsupported,
+                           grubBlocks.last == .platformConditional {
+                            grubBlocks.removeLast()
+                        } else {
+                            controlStatus = .malformed
+                        }
+                    } else if command == "menuentry" || command == "submenu" {
+                        handled = true
+                        if opensGrubMenuBlock(logical.raw, words: logical.words), !logical.unsupported {
+                            grubBlocks.append(.menuentry)
+                        } else {
+                            controlStatus = .unsupported
+                        }
+                    } else if command == "}" {
+                        handled = true
+                        if logical.words.count == 1, !logical.unsupported,
+                           grubBlocks.last == .menuentry {
+                            grubBlocks.removeLast()
+                        } else {
+                            controlStatus = .malformed
+                        }
+                    }
+                }
+                if handled {
+                    if let controlStatus {
+                        let message = controlStatus == .malformed
+                            ? "Line \(startLine): unbalanced GRUB control block."
+                            : "Line \(startLine): unsupported or invalid GRUB control syntax."
+                        issues.append(.init(path: source, status: controlStatus, message: message))
+                    }
+                } else if logical.unsupported || !parseLine(logical.words, format: format, context: context, into: &dependencies) {
                     issues.append(.init(path: source, status: .unsupported, message: "Line \(startLine): unsupported or invalid configuration syntax."))
                 }
             }
@@ -243,7 +287,40 @@ enum BootConfigurationAnalyzer {
             if logical.byteCount > lineLimit { limits.append("\(source):\(startLine): logical line exceeds 16 KiB.") }
             issues.append(.init(path: source, status: .malformed, message: "Line \(startLine): dangling continuation."))
         }
+        if !grubBlocks.isEmpty {
+            issues.append(.init(path: source, status: .malformed, message: "GRUB menuentry or platform conditional block is not closed."))
+        }
         return !cancellation.isCancelled
+    }
+
+    private static func isSupportedPlatformConditional(_ raw: String) -> Bool {
+        let pattern = #"^\s*if\s+\[\s*"x\$grub_platform"\s*=\s*x(?:pc|efi)\s*\];\s*then\s*$"#
+        return raw.range(of: pattern, options: .regularExpression) != nil
+    }
+
+    private static func opensGrubMenuBlock(_ raw: String, words: [Word]) -> Bool {
+        guard words.count >= 3,
+              words.allSatisfy({ !$0.dynamic }),
+              !words[1].value.isEmpty,
+              words.last?.value == "{" else { return false }
+
+        let arguments = Array(words.dropFirst(2).dropLast())
+        var index = 0
+        while index < arguments.count {
+            guard arguments[index].value == "--class",
+                  index + 1 < arguments.count else { return false }
+
+            let value = arguments[index + 1].value
+            guard !value.isEmpty,
+                  !value.hasPrefix("-"),
+                  !value.contains("{"),
+                  !value.contains("}") else { return false }
+            index += 2
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasSuffix("{") else { return false }
+        let beforeBrace = trimmed.dropLast().last
+        return beforeBrace?.isWhitespace == true
     }
 
     private struct LineContext {
@@ -284,6 +361,14 @@ enum BootConfigurationAnalyzer {
             return parseArguments(args.dropFirst(), context: context, into: &out)
         case (.grub, "initrd"), (.grub, "initrdefi"), (.grub, "initrd16"):
             return paths(.initrdPath, multiple: true)
+        case (.grub, "chainloader"):
+            guard args.count == 1, let path = args.first,
+                  isSafeGRUBPath(path.value),
+                  !path.value.contains("$("), !path.value.contains("`") else { return false }
+            context.add(.fileExistence, path, into: &out)
+        case (.grub, "terminal_output"):
+            let supportedOutputs: Set<String> = ["console", "gfxterm", "serial", "vga_text", "mda_text", "morse", "spkmodem"]
+            guard !args.isEmpty, args.allSatisfy({ !($0.dynamic) && supportedOutputs.contains($0.value) }) else { return false }
         case (.grub, "source"), (.grub, "configfile"), (.syslinux, "include"), (.syslinux, "config"):
             return paths(.configurationReference)
         case (.syslinux, "append"):
@@ -311,6 +396,13 @@ enum BootConfigurationAnalyzer {
         default: return false
         }
         return true
+    }
+
+    private static func isSafeGRUBPath(_ path: String) -> Bool {
+        guard !path.isEmpty, !path.hasPrefix("-"), !path.hasPrefix("+"),
+              !path.contains("("), !path.contains(")"), !path.contains("\\"),
+              !path.contains(":"), !path.contains(";") else { return false }
+        return !path.split(separator: "/", omittingEmptySubsequences: false).contains("..")
     }
 
     private static func search(_ command: String, args: [Word]) -> (BootDependencyType, Word)? {

@@ -800,6 +800,159 @@ final class ISO9660FilesystemReaderTests: XCTestCase {
         XCTAssertEqual(context.rootSystemUseSkip, 21)
     }
 
+    func testAAIPALIsRecognizedAndValidatedInSUSP110CompatibilityMode() throws {
+        let image = makeImage()
+        let (reader, volume, token) = try details(image)
+        let al = aaipEntry(flags: 0, components: [(0, Array("user.note".utf8)), (0, Array("value".utf8))])
+        var budget: UInt64 = 0
+        let attributes = try ISO9660SUSPParser.parse(systemUse: Array(al), skip: 0, reader: reader,
+            volume: volume, totalByteCount: UInt64(image.count), limits: .default,
+            metadataBytes: &budget, cancellation: token,
+            aaipContext: .susp110Compatibility(extensionSequenceCount: 1))
+        XCTAssertTrue(attributes.hasUnpreservedAAIPMetadata)
+
+        let unknown = Data([0x5a, 0x5a, 4, 1])
+        XCTAssertThrowsError(try ISO9660SUSPParser.parse(systemUse: Array(unknown), skip: 0, reader: reader,
+            volume: volume, totalByteCount: UInt64(image.count), limits: .default,
+            metadataBytes: &budget, cancellation: token,
+            aaipContext: .susp110Compatibility(extensionSequenceCount: 1))) { error in
+            XCTAssertEqual((error as? ISOFilesystemFailure)?.status, .unsupported)
+        }
+        let unannouncedAfterES = Data([0x45, 0x53, 5, 1, 0]) + al
+        budget = 0
+        XCTAssertThrowsError(try ISO9660SUSPParser.parse(systemUse: Array(unannouncedAfterES), skip: 0, reader: reader,
+            volume: volume, totalByteCount: UInt64(image.count), limits: .default,
+            metadataBytes: &budget, cancellation: token,
+            aaipContext: .susp110Compatibility(extensionSequenceCount: 1))) { error in
+            XCTAssertEqual((error as? ISOFilesystemFailure)?.status, .unsupported)
+        }
+    }
+
+    func testAAIPLogicalComponentHeadersAndPayloadsMayCrossALBoundaries() throws {
+        let image = makeImage()
+        let (reader, volume, token) = try details(image)
+        let components = Data([0, 4]) + Data("name".utf8) + Data([0, 5]) + Data("value".utf8)
+        let splitHeader = aaipField(flags: 1, payload: [0])
+            + aaipField(flags: 0, payload: Array(components.dropFirst()))
+        let splitPayload = aaipField(flags: 1, payload: [0, 4, 0x6e, 0x61])
+            + aaipField(flags: 0, payload: [0x6d, 0x65, 0, 5] + Array("value".utf8))
+        for systemUse in [splitHeader, splitPayload] {
+            var budget: UInt64 = 0
+            let attributes = try ISO9660SUSPParser.parse(systemUse: Array(systemUse), skip: 0, reader: reader,
+                volume: volume, totalByteCount: UInt64(image.count), limits: .default,
+                metadataBytes: &budget, cancellation: token,
+                aaipContext: .susp110Compatibility(extensionSequenceCount: 1))
+            XCTAssertTrue(attributes.hasUnpreservedAAIPMetadata)
+        }
+    }
+
+    func testAAIPALContinuationAcrossCEAndAnnouncedExtensionContext() throws {
+        var image = makeImage()
+        let (reader, volume, token) = try details(image)
+        let continuation = aaipField(flags: 0, payload: Array("me".utf8) + [0, 5] + Array("value".utf8))
+        image.replaceSubrange((25 * block)..<(25 * block + continuation.count), with: continuation)
+        let updatedReader = SliceReader(image)
+        let firstAL = aaipField(flags: 1, payload: [0, 4] + Array("na".utf8))
+        let ce = suspCE(block: 25, offset: 0, length: UInt32(continuation.count))
+        let erRR = Data([0x45, 0x52, 18, 1, 10, 0, 0, 1]) + Data("RRIP_1991A".utf8)
+        let erAAIP = Data([0x45, 0x52, 17, 1, 9, 0, 0, 1]) + Data("AAIP_0200".utf8)
+        let esAAIP = Data([0x45, 0x53, 5, 1, 1])
+        var budget: UInt64 = 0
+        let attributes = try ISO9660SUSPParser.parse(systemUse: Array(erRR + erAAIP + esAAIP + firstAL + ce),
+            skip: 0, reader: updatedReader, volume: volume, totalByteCount: UInt64(image.count),
+            limits: .default, metadataBytes: &budget, cancellation: token,
+            aaipContext: .announced(sequenceNumber: 1, extensionSequenceCount: 2))
+        XCTAssertTrue(attributes.hasUnpreservedAAIPMetadata)
+        XCTAssertEqual(budget, UInt64(continuation.count))
+
+        let wrongES = Data([0x45, 0x53, 5, 1, 0])
+        budget = 0
+        XCTAssertThrowsError(try ISO9660SUSPParser.parse(systemUse: Array(erRR + erAAIP + wrongES + aaipEntry(flags: 0,
+            components: [(0, Array("name".utf8)), (0, Array("value".utf8))])), skip: 0, reader: reader,
+            volume: volume, totalByteCount: UInt64(image.count), limits: .default,
+            metadataBytes: &budget, cancellation: token,
+            aaipContext: .announced(sequenceNumber: 1, extensionSequenceCount: 2))) { error in
+            XCTAssertEqual((error as? ISOFilesystemFailure)?.status, .unsupported)
+        }
+        let invalidSequences: [UInt8] = [2, 255]
+        for invalidSequence in invalidSequences {
+            var invalidBudget: UInt64 = 0
+            let invalidES = Data([0x45, 0x53, 5, 1, invalidSequence])
+            XCTAssertThrowsError(try ISO9660SUSPParser.parse(systemUse: Array(invalidES), skip: 0, reader: reader,
+                volume: volume, totalByteCount: UInt64(image.count), limits: .default,
+                metadataBytes: &invalidBudget, cancellation: token,
+                aaipContext: .announced(sequenceNumber: 1, extensionSequenceCount: 2))) { error in
+                XCTAssertEqual((error as? ISOFilesystemFailure)?.status, .malformed)
+            }
+        }
+    }
+
+    func testMalformedAAIPLengthVersionFlagsPairsAndContinuationAreRejected() throws {
+        let image = makeImage()
+        let (reader, volume, token) = try details(image)
+        let valid = aaipEntry(flags: 0, components: [(0, Array("name".utf8)), (0, Array("value".utf8))])
+        var fixtures: [Data] = []
+        fixtures.append(Data([0x41, 0x4c, 4, 1]))
+        var badVersion = valid; badVersion[3] = 2; fixtures.append(badVersion)
+        var badFlags = valid; badFlags[4] = 0x80; fixtures.append(badFlags)
+        fixtures.append(aaipField(flags: 0, payload: [2, 0]))
+        fixtures.append(aaipEntry(flags: 0, components: [(0, Array("name".utf8))]))
+        fixtures.append(aaipEntry(flags: 1, components: [(0, Array("name".utf8)), (0, Array("value".utf8))]))
+        fixtures.append(aaipField(flags: 0, payload: [0]))
+        for bytes in fixtures {
+            var budget: UInt64 = 0
+            XCTAssertThrowsError(try ISO9660SUSPParser.parse(systemUse: Array(bytes), skip: 0, reader: reader,
+                volume: volume, totalByteCount: UInt64(image.count), limits: .default,
+                metadataBytes: &budget, cancellation: token,
+                aaipContext: .susp110Compatibility(extensionSequenceCount: 1)))
+        }
+    }
+
+    func testRockRidgeEnumerationWithAAIPMetadataRemainsCompleteAndNonDegraded() throws {
+        var image = makeImage()
+        let sp = Data([0x53, 0x50, 7, 1, 0xbe, 0xef, 0])
+        let er = Data([0x45, 0x52, 18, 1, 10, 0, 0, 1]) + Data("RRIP_1991A".utf8)
+        let al = aaipEntry(flags: 0, components: [(0, Array("user.acl".utf8)), (0, Array([0x01, 0x02]))])
+        let root = record(id: [0], lba: 20, size: 2048, flags: 2, systemUse: sp + er + al)
+            + record(id: [1], lba: 20, size: 2048, flags: 2)
+            + record(id: Array("FILE;1".utf8), lba: 24, size: 1, systemUse: al)
+        image.replaceSubrange((20 * block)..<(20 * block + root.count), with: root)
+        let report = ISOStructureParser.parse(headerData: image, totalByteCount: UInt64(image.count))
+        let fs = try ISO9660FilesystemReader(reader: SliceReader(image), report: report,
+            totalByteCount: UInt64(image.count))
+        var entries: [ISO9660FilesystemEntry] = []
+        let result = fs.enumerateEntries(cancellation: InspectionCancellationToken()) { entries.append($0) }
+        XCTAssertEqual(result.status, .success, result.message ?? "")
+        XCTAssertEqual(result.selection?.view, .rockRidge)
+        XCTAssertFalse(result.selection?.isDegraded ?? true)
+        XCTAssertTrue(result.selection?.diagnostics.contains(where: { $0.contains("AAIP ACL and extended-attribute metadata was recognized but is not preserved") }) ?? false)
+        XCTAssertEqual(entries.map(\.pathString), ["FILE"])
+    }
+
+    func testRockRidgeEnumerationWithAnnouncedAAIPRequiresMatchingES() throws {
+        var image = makeImage()
+        let sp = Data([0x53, 0x50, 7, 1, 0xbe, 0xef, 0])
+        let erRR = Data([0x45, 0x52, 18, 1, 10, 0, 0, 1]) + Data("RRIP_1991A".utf8)
+        let erAAIP = Data([0x45, 0x52, 17, 1, 9, 0, 0, 1]) + Data("AAIP_0200".utf8)
+        let esRR = Data([0x45, 0x53, 5, 1, 0])
+        let esAAIP = Data([0x45, 0x53, 5, 1, 1])
+        let rr = Data([0x52, 0x52, 5, 1, 0])
+        let al = aaipEntry(flags: 0, components: [(0, Array("user.note".utf8)), (0, Array("value".utf8))])
+        let rootUse = sp + erRR + erAAIP + esRR + rr + esAAIP + al
+        let root = record(id: [0], lba: 20, size: 2048, flags: 2, systemUse: rootUse)
+            + record(id: [1], lba: 20, size: 2048, flags: 2)
+            + record(id: Array("FILE;1".utf8), lba: 24, size: 1, systemUse: esAAIP + al)
+        image.replaceSubrange((20 * block)..<(20 * block + root.count), with: root)
+        let report = ISOStructureParser.parse(headerData: image, totalByteCount: UInt64(image.count))
+        let fs = try ISO9660FilesystemReader(reader: SliceReader(image), report: report,
+            totalByteCount: UInt64(image.count))
+        let result = fs.enumerateEntries(cancellation: InspectionCancellationToken()) { _ in }
+        XCTAssertEqual(result.status, .success, result.message ?? "")
+        XCTAssertEqual(result.selection?.view, .rockRidge)
+        XCTAssertFalse(result.selection?.isDegraded ?? true)
+        XCTAssertTrue(result.selection?.diagnostics.contains(where: { $0.contains("AAIP ACL and extended-attribute metadata was recognized but is not preserved") }) ?? false)
+    }
+
     func testRockRidgeRelocationAndUnsupportedSpecialFileAreExplicit() throws {
         var image = makeImage()
         let sp = Data([0x53, 0x50, 7, 1, 0xbe, 0xef, 0])
@@ -966,6 +1119,23 @@ final class ISO9660FilesystemReaderTests: XCTestCase {
         var little = Data(count: 4); put32(value, &little, 0)
         var big = Data(count: 4); put32BE(value, &big, 0)
         data.append(little); data.append(big)
+    }
+
+    private func aaipEntry(flags: UInt8, components: [(UInt8, [UInt8])]) -> Data {
+        var payload = Data()
+        for (componentFlags, bytes) in components {
+            payload.append(componentFlags)
+            payload.append(UInt8(bytes.count))
+            payload.append(contentsOf: bytes)
+        }
+        return aaipField(flags: flags, payload: Array(payload))
+    }
+
+    private func aaipField(flags: UInt8, payload: [UInt8]) -> Data {
+        var data = Data([0x41, 0x4c, 0, 1, flags])
+        data.append(contentsOf: payload)
+        data[2] = UInt8(data.count)
+        return data
     }
 
     private func filesystem(_ reader: SliceReader, _ image: Data) throws -> (ISO9660FilesystemReader, InspectionCancellationToken) {

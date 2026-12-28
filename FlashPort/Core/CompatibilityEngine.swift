@@ -637,6 +637,20 @@ enum CompatibilityEngine {
                                  isComplete: isComplete, successfulBootGuaranteed: false, secureBootTrustValidated: false)
     }
 
+    /// Keep evidence and verified mismatches tied to individual expressions, including
+    /// those that a distribution-specific profile can safely replace with proposals.
+    static func bootDependencyID(_ dependency: BootConfigurationDependency) -> String {
+        "dependency-\(dependency.sourcePath)-\(dependency.lineNumber)-\(dependency.type.rawValue)-\(dependency.literalValue ?? String(describing: dependency.resolution))"
+    }
+
+    /// A plan has one destination. Identical literal requirements share a verification
+    /// action, but distinct label values and filesystem safety actions remain separate.
+    static func bootLabelVerificationAction(for requiredLabel: String) -> CompatibilityRequiredAction {
+        .init(id: "verify-boot-label-\(requiredLabel)", kind: .verifyDestinationLabel,
+              description: "Independently verify the destination's boot-visible filesystem label to assess boot expressions requiring \(requiredLabel).",
+              path: nil, expression: nil)
+    }
+
     private static func evaluate(
         _ dependency: BootConfigurationDependency,
         sourceEntries: [String: [CompatibilitySourceEntry]], destination: DestinationVolumeMetadata,
@@ -644,7 +658,7 @@ enum CompatibilityEngine {
         action: (String, CompatibilityActionKind, String, String?, String?) -> Void,
         isComplete: inout Bool
     ) {
-        let id = "dependency-\(dependency.sourcePath)-\(dependency.lineNumber)-\(dependency.type.rawValue)-\(dependency.literalValue ?? String(describing: dependency.resolution))"
+        let id = bootDependencyID(dependency)
         guard dependency.resolution == .literal, let value = dependency.literalValue, !value.isEmpty else {
             finding(id, .bootDependency, .requiredAction,
                     "Boot dependency is \(dependency.resolution); it cannot be resolved as a literal.", dependency.sourcePath, dependency.originalExpression)
@@ -660,7 +674,8 @@ enum CompatibilityEngine {
                 } ?? ""
                 finding(id, .bootDependency, .requiredAction,
                         "Required label \(value) cannot be checked because no verified destination boot-visible label is available.\(userProvidedDetail)", dependency.sourcePath, dependency.originalExpression)
-                action(id, .verifyDestinationLabel, "Verify or choose a destination filesystem label required by this boot expression.", dependency.sourcePath, dependency.originalExpression)
+                let verification = bootLabelVerificationAction(for: value)
+                action(verification.id, verification.kind, verification.description, verification.path, verification.expression)
                 isComplete = false
                 return
             }
