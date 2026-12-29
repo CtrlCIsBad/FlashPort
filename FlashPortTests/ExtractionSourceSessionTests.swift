@@ -163,10 +163,19 @@ final class ExtractionSourceSessionTests: XCTestCase {
 
     func testTruncatedSourceAndShortReadsDoNotBecomeEOF() throws {
         let image = makeImage()
-        let truncatedReader = SliceReader(image, expectedByteCount: UInt64(24 * block + 4))
+        // A truncated source must not produce an inventory.
+        let initiallyTruncatedReader = SliceReader(image, expectedByteCount: UInt64(24 * block + 4))
+        let initiallyTruncatedSession = try makeSession(image, reader: initiallyTruncatedReader)
+        let initialResult = initiallyTruncatedSession.enumerate(cancellation: InspectionCancellationToken())
+        XCTAssertEqual(initialResult.status, .incomplete)
+        XCTAssertNil(initialResult.value)
+
+        // A source shortened after successful enumeration must invalidate cursors.
+        let truncatedReader = SliceReader(image)
         let truncatedSession = try makeSession(image, reader: truncatedReader)
         let truncatedInventory = try XCTUnwrap(truncatedSession.enumerate(cancellation: InspectionCancellationToken()).value)
         let single = try XCTUnwrap(truncatedInventory.entries.first { $0.entry.path.value == "single.bin" })
+        truncatedReader.expectedOverride = UInt64(24 * block + 4)
         XCTAssertThrowsError(try truncatedSession.makeFileCursor(for: single.identifier,
             cancellation: InspectionCancellationToken())) { error in
             guard let sessionError = error as? ExtractionSourceSessionError,
