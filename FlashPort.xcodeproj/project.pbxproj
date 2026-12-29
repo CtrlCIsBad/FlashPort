@@ -64,6 +64,9 @@
 		C0000000000000000000003A /* GentooCompatibilityProfileTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0000000000000000000003A /* GentooCompatibilityProfileTests.swift */; };
 		C0000000000000000000003B /* ExtractionModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0000000000000000000003B /* ExtractionModels.swift */; };
 		C0000000000000000000003C /* ExtractionModelsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0000000000000000000003C /* ExtractionModelsTests.swift */; };
+		C0000000000000000000003D /* ExtractionSourceSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0000000000000000000003D /* ExtractionSourceSession.swift */; };
+		C0000000000000000000003E /* ExtractionFileCursor.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0000000000000000000003E /* ExtractionFileCursor.swift */; };
+		C0000000000000000000003F /* ExtractionSourceSessionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0000000000000000000003F /* ExtractionSourceSessionTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -137,6 +140,9 @@
 		B0000000000000000000003A /* GentooCompatibilityProfileTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GentooCompatibilityProfileTests.swift; sourceTree = "<group>"; };
 		B0000000000000000000003B /* ExtractionModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExtractionModels.swift; sourceTree = "<group>"; };
 		B0000000000000000000003C /* ExtractionModelsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExtractionModelsTests.swift; sourceTree = "<group>"; };
+		B0000000000000000000003D /* ExtractionSourceSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExtractionSourceSession.swift; sourceTree = "<group>"; };
+		B0000000000000000000003E /* ExtractionFileCursor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExtractionFileCursor.swift; sourceTree = "<group>"; };
+		B0000000000000000000003F /* ExtractionSourceSessionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExtractionSourceSessionTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -218,6 +224,8 @@
 				B00000000000000000000037 /* CompatibilityEngine.swift */,
 				B00000000000000000000038 /* GentooCompatibilityProfile.swift */,
 				B0000000000000000000003B /* ExtractionModels.swift */,
+				B0000000000000000000003D /* ExtractionSourceSession.swift */,
+				B0000000000000000000003E /* ExtractionFileCursor.swift */,
 			);
 			path = Core;
 			sourceTree = "<group>";
@@ -282,6 +290,7 @@
 				B00000000000000000000039 /* CompatibilityEngineTests.swift */,
 				B0000000000000000000003A /* GentooCompatibilityProfileTests.swift */,
 				B0000000000000000000003C /* ExtractionModelsTests.swift */,
+				B0000000000000000000003F /* ExtractionSourceSessionTests.swift */,
 			);
 			path = FlashPortTests;
 			sourceTree = "<group>";
@@ -429,6 +438,8 @@
 				C00000000000000000000037 /* CompatibilityEngine.swift in Sources */,
 				C00000000000000000000038 /* GentooCompatibilityProfile.swift in Sources */,
 				C0000000000000000000003B /* ExtractionModels.swift in Sources */,
+				C0000000000000000000003D /* ExtractionSourceSession.swift in Sources */,
+				C0000000000000000000003E /* ExtractionFileCursor.swift in Sources */,
 				C00000000000000000000019 /* ISOFilePicker.swift in Sources */,
 				C0000000000000000000001A /* ISOInspectionService.swift in Sources */,
 			);
@@ -457,6 +468,7 @@
 				C00000000000000000000039 /* CompatibilityEngineTests.swift in Sources */,
 				C0000000000000000000003A /* GentooCompatibilityProfileTests.swift in Sources */,
 				C0000000000000000000003C /* ExtractionModelsTests.swift in Sources */,
+				C0000000000000000000003F /* ExtractionSourceSessionTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

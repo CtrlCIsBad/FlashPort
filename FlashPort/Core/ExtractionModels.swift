@@ -53,6 +53,7 @@ struct ExtractionRelativePath: Equatable, Hashable, Sendable {
 enum ExtractionEntryKind: String, Equatable, Sendable {
     case directory
     case regularFile
+    case symbolicLink
 }
 
 struct ExtractionInventoryEntry: Equatable, Sendable {
@@ -80,6 +81,7 @@ struct ExtractionResourceLimits: Equatable, Sendable {
     let filesystemLimits: ISOFilesystemLimits
 
     var maximumInventoryEntries: Int { filesystemLimits.maximumEntryCount }
+    /// Conservative inventory-metadata estimate; this is not an exact process-memory limit.
     var maximumMetadataMemoryBytes: UInt64 { filesystemLimits.maximumMetadataBytes }
     var maximumPathDepth: Int { filesystemLimits.maximumDepth }
     var maximumPathLength: Int { filesystemLimits.maximumPathLength }
