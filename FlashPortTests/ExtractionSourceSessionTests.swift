@@ -178,10 +178,7 @@ final class ExtractionSourceSessionTests: XCTestCase {
         truncatedReader.expectedOverride = UInt64(24 * block + 4)
         XCTAssertThrowsError(try truncatedSession.makeFileCursor(for: single.identifier,
             cancellation: InspectionCancellationToken())) { error in
-            guard let sessionError = error as? ExtractionSourceSessionError,
-                  case .sourceIdentityChanged = sessionError else {
-                return XCTFail("Expected truncated source rejection, got \(error)")
-            }
+            XCTAssertEqual(error as? ExtractionCursorError, .sourceChanged)
         }
         XCTAssertThrowsError(try truncatedSession.makeFileCursor(for: single.identifier,
             cancellation: InspectionCancellationToken())) {
