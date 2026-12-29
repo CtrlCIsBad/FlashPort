@@ -19,13 +19,16 @@ struct UDFFilesystemReader {
     }
 
     /// A failed traversal returns no entries. The root itself is omitted.
-    func enumerateEntries(cancellation: InspectionCancellationToken) -> ISOFilesystemReadResult<[UDFFilesystemEntry]> {
+    func enumerateEntries(
+        cancellation: InspectionCancellationToken,
+        validateEntry: (UDFFilesystemEntry) throws -> Void = { _ in }
+    ) -> ISOFilesystemReadResult<[UDFFilesystemEntry]> {
         do {
             guard limits.maximumDepth >= 0, limits.maximumEntryCount >= 0 else {
                 throw unsupported("Invalid UDF traversal limits.")
             }
             var reads = try makeReads(cancellation)
-            let entries = try walk(reads: &reads)
+            let entries = try walk(reads: &reads, validateEntry: validateEntry)
             try UDFDescriptorParser.checkCancellation(cancellation)
             return .success(entries)
         } catch UDFDescriptorParser.Stop.metadataBudget {
@@ -71,6 +74,44 @@ struct UDFFilesystemReader {
             let data = try readValidatedRange(entry, offset: offset, length: length, reads: &reads)
             try UDFDescriptorParser.checkCancellation(cancellation)
             return .success(data)
+        } catch UDFDescriptorParser.Stop.metadataBudget {
+            return .failure(.unsupported, "The UDF file metadata budget was exceeded.")
+        } catch let failure as ISOFilesystemFailure {
+            return .failure(failure.status, failure.message)
+        } catch {
+            return .failure(.ioFailure, error.localizedDescription)
+        }
+    }
+
+    /// Re-reads and validates the originating File Entry before an extraction cursor is
+    /// issued. The entry must match the complete parsed type, size and allocation layout;
+    /// callers cannot use this hook to validate caller-invented physical extents.
+    func validateFileForExtraction(_ entry: UDFFilesystemEntry,
+                                   cancellation: InspectionCancellationToken) -> ISOFilesystemReadResult<Void> {
+        do {
+            var reads = try makeReads(cancellation)
+            guard entry.type == .regularFile else {
+                throw unsupported("Only regular UDF files can be opened for extraction.")
+            }
+            try validatePhysicalExtent(entry.icb)
+            guard entry.icb.byteLength == UInt32(blockSize) else {
+                throw malformed("Invalid UDF file ICB length.")
+            }
+            let source = try readFileEntry(entry.icb, reads: &reads)
+            guard source.type == entry.type, source.size == entry.logicalSize,
+                  source.allocation == entry.allocation else {
+                throw malformed("The UDF extraction entry disagrees with its originating File Entry.")
+            }
+            if case let .embedded(start, count) = source.allocation {
+                let minimum = entry.icb.byteOffset + 176
+                let end = entry.icb.byteOffset + UInt64(entry.icb.byteLength)
+                guard start >= minimum, start <= end, (start - minimum).isMultiple(of: 4),
+                      UInt64(count) == entry.logicalSize, UInt64(count) <= end - start else {
+                    throw malformed("Invalid UDF embedded file allocation.")
+                }
+            }
+            try UDFDescriptorParser.checkCancellation(cancellation)
+            return .success(())
         } catch UDFDescriptorParser.Stop.metadataBudget {
             return .failure(.unsupported, "The UDF file metadata budget was exceeded.")
         } catch let failure as ISOFilesystemFailure {
@@ -143,7 +184,10 @@ struct UDFFilesystemReader {
         let entry: FileEntry
     }
 
-    private func walk(reads: inout MetadataReads) throws -> [UDFFilesystemEntry] {
+    private func walk(
+        reads: inout MetadataReads,
+        validateEntry: (UDFFilesystemEntry) throws -> Void
+    ) throws -> [UDFFilesystemEntry] {
         let root = volume.fileSet.rootDirectoryICB
         let checkedRoot = try recordedExtent(length: root.byteLength, block: root.logicalBlockAddress,
                                              reference: root.partitionReferenceIndex)
@@ -167,14 +211,19 @@ struct UDFFilesystemReader {
                 guard (entry.type == .directory) == child.isDirectory else {
                     throw malformed("The UDF file identifier and ICB disagree on the entry type.")
                 }
+                let inventoryEntry = UDFFilesystemEntry(
+                    path: path, type: entry.type, icb: child.icb,
+                    logicalSize: entry.size, allocation: entry.allocation
+                )
+                try validateEntry(inventoryEntry)
+
                 if entry.type == .directory {
                     guard directoryBlocks.insert(child.icb.logicalBlockAddress).inserted else {
                         throw malformed("A UDF directory cycle or repeated directory ICB was found.")
                     }
                     subdirectories.append(Directory(path: path, icb: child.icb, parent: directory.icb, entry: entry))
                 }
-                entries.append(UDFFilesystemEntry(path: path, type: entry.type, icb: child.icb,
-                                                  logicalSize: entry.size, allocation: entry.allocation))
+                entries.append(inventoryEntry)
             }
             pending.append(contentsOf: subdirectories.reversed())
         }

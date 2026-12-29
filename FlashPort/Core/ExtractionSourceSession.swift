@@ -33,8 +33,32 @@ struct ExtractionSourceInventoryEntry: Equatable, Sendable {
 struct ExtractionSourceInventory: Equatable, Sendable {
     let entries: [ExtractionSourceInventoryEntry]
     let totalLogicalFileBytes: UInt64
-    let filesystemView: ISO9660FilesystemViewKind
+    let filesystemKind: ExtractionSourceFilesystemKind
+    /// Present only for ISO 9660/Rock Ridge/Joliet inventories.
+    var filesystemView: ISO9660FilesystemViewKind? {
+        guard case let .iso9660(view) = filesystemKind else { return nil }
+        return view
+    }
     let diagnostics: [String]
+
+    init(entries: [ExtractionSourceInventoryEntry], totalLogicalFileBytes: UInt64,
+         filesystemView: ISO9660FilesystemViewKind, diagnostics: [String]) {
+        self.init(entries: entries, totalLogicalFileBytes: totalLogicalFileBytes,
+                  filesystemKind: .iso9660(filesystemView), diagnostics: diagnostics)
+    }
+
+    init(entries: [ExtractionSourceInventoryEntry], totalLogicalFileBytes: UInt64,
+         filesystemKind: ExtractionSourceFilesystemKind, diagnostics: [String]) {
+        self.entries = entries
+        self.totalLogicalFileBytes = totalLogicalFileBytes
+        self.filesystemKind = filesystemKind
+        self.diagnostics = diagnostics
+    }
+}
+
+enum ExtractionSourceFilesystemKind: Equatable, Sendable {
+    case iso9660(ISO9660FilesystemViewKind)
+    case udf
 }
 
 /// Caller-provided identity/length evidence for later coordinated lifecycle checks.
@@ -60,7 +84,7 @@ enum ExtractionSourceSessionError: Error, Equatable, Sendable {
     case fileEntryRejected(ISOFilesystemReadStatus, String)
 }
 
-/// A single operation-scoped owner of one random-access source and one coherent ISO view.
+/// A single operation-scoped owner of one random-access source and one validated filesystem view.
 /// Every filesystem and cursor read is serialized by the session lock. No reader is closed
 /// unless ownership was explicitly transferred with `.session`.
 final class ExtractionSourceSession {
@@ -77,7 +101,13 @@ final class ExtractionSourceSession {
     private let lock = NSLock()
     let sessionID = UUID()
     private let reader: ByteChunkReading
-    private let filesystemReader: ISO9660FilesystemReader
+    private enum FilesystemReader {
+        case iso9660(ISO9660FilesystemReader)
+        case udf(UDFFilesystemReader)
+    }
+    private let filesystemReader: FilesystemReader
+    private let sourceFilesystemKind: ExtractionSourceFilesystemKind
+    private let sourceDiagnostics: [String]
     private let totalByteCount: UInt64
     private let limits: ExtractionResourceLimits
     private let ownership: ExtractionReaderOwnership
@@ -87,7 +117,28 @@ final class ExtractionSourceSession {
     private var hasEnumerated = false
     private var committedInventory: ExtractionSourceInventory?
     private var committedSelection: ISO9660FilesystemViewSelection?
-    private var committedFiles: [UUID: ISO9660FilesystemEntry] = [:]
+    private enum TrustedFile {
+        case iso9660(ISO9660FilesystemEntry)
+        case udf(UDFFilesystemEntry)
+
+        var logicalSize: UInt64 {
+            switch self {
+            case let .iso9660(entry): return entry.logicalSize
+            case let .udf(entry): return entry.logicalSize
+            }
+        }
+        var isRegularFile: Bool {
+            switch self {
+            case let .iso9660(entry): return entry.type == .regularFile && entry.symbolicLinkTarget == nil
+            case let .udf(entry): return entry.type == .regularFile
+            }
+        }
+    }
+    private struct CursorExtent {
+        let byteLength: UInt64
+        let sourceOffset: UInt64?
+    }
+    private var committedFiles: [UUID: TrustedFile] = [:]
     private var cursorStates: [UUID: CursorState] = [:]
     private var enumerationFailure: (ISOFilesystemReadStatus, String)?
 
@@ -99,8 +150,40 @@ final class ExtractionSourceSession {
         self.limits = limits
         self.ownership = ownership
         self.initialIdentity = sourceIdentity
-        self.filesystemReader = try ISO9660FilesystemReader(reader: reader, report: report,
-            totalByteCount: totalByteCount, limits: limits.filesystemLimits)
+        self.filesystemReader = .iso9660(try ISO9660FilesystemReader(reader: reader, report: report,
+            totalByteCount: totalByteCount, limits: limits.filesystemLimits))
+        self.sourceFilesystemKind = .iso9660(.primary)
+        self.sourceDiagnostics = []
+    }
+
+    /// Creates a trusted UDF source session from already validated UDF volume metadata.
+    /// The same reader is used for enumeration, allocation validation and cursor reads.
+    init(reader: ByteChunkReading, udfVolume: UDFVolumeMetadata, totalByteCount: UInt64,
+         limits: ExtractionResourceLimits = .standard, ownership: ExtractionReaderOwnership = .caller,
+         sourceIdentity: ExtractionSourceIdentity? = nil) throws {
+        self.reader = reader
+        self.totalByteCount = totalByteCount
+        self.limits = limits
+        self.ownership = ownership
+        self.initialIdentity = sourceIdentity
+        self.filesystemReader = .udf(UDFFilesystemReader(reader: reader, volume: udfVolume,
+            totalByteCount: totalByteCount, limits: limits.filesystemLimits))
+        self.sourceFilesystemKind = .udf
+        self.sourceDiagnostics = []
+    }
+
+    init(reader: ByteChunkReading, udfDiscovery: UDFVolumeDiscovery, totalByteCount: UInt64,
+         limits: ExtractionResourceLimits = .standard, ownership: ExtractionReaderOwnership = .caller,
+         sourceIdentity: ExtractionSourceIdentity? = nil) throws {
+        self.reader = reader
+        self.totalByteCount = totalByteCount
+        self.limits = limits
+        self.ownership = ownership
+        self.initialIdentity = sourceIdentity
+        self.filesystemReader = .udf(UDFFilesystemReader(reader: reader, volume: udfDiscovery.metadata,
+            totalByteCount: totalByteCount, limits: limits.filesystemLimits))
+        self.sourceFilesystemKind = .udf
+        self.sourceDiagnostics = udfDiscovery.diagnostics
     }
 
     deinit { invalidate() }
@@ -109,7 +192,11 @@ final class ExtractionSourceSession {
     /// the selected view's final validation passes, and the complete inventory validates.
     func enumerate(cancellation: InspectionCancellationToken) -> ISOFilesystemReadResult<ExtractionSourceInventory> {
         lock.lock()
-        defer { lock.unlock() }
+        var closeReaderAfterUnlock = false
+        defer {
+            lock.unlock()
+            if closeReaderAfterUnlock { reader.close() }
+        }
         guard state == .active else { return .failure(.incomplete, "Extraction source session is invalidated.") }
         if cancellation.isCancelled {
             if enumerationFailure?.0 == .cancelled, let failure = enumerationFailure {
@@ -123,33 +210,89 @@ final class ExtractionSourceSession {
             }
             return .failure(.cancelled, "Extraction inventory request was cancelled.")
         }
+        if let currentLength = reader.expectedByteCount, currentLength != totalByteCount {
+            closeReaderAfterUnlock = invalidateLocked()
+            let message = "The source length changed before filesystem enumeration."
+            enumerationFailure = (.incomplete, message)
+            return .failure(.incomplete, message)
+        }
+        if let initialLength = initialIdentity?.byteCount, initialLength != totalByteCount {
+            closeReaderAfterUnlock = invalidateLocked()
+            let message = "The source length differs from the session identity before enumeration."
+            enumerationFailure = (.incomplete, message)
+            return .failure(.incomplete, message)
+        }
         if let enumerationFailure { return .failure(enumerationFailure.0, enumerationFailure.1) }
         if let committedInventory { return .success(committedInventory, selection: committedSelection) }
         guard !hasEnumerated else { return .failure(.incomplete, "Extraction inventory was not committed.") }
         hasEnumerated = true
 
-        var filesystemEntries: [ISO9660FilesystemEntry] = []
+        var filesystemEntries: [TrustedFile] = []
+        var isoSelection: ISO9660FilesystemViewSelection?
         var metadataBytes: UInt64 = 0
         var budgetExceeded = false
-        let result = filesystemReader.enumerateEntries(cancellation: cancellation) { entry in
-            guard !budgetExceeded else { return }
-            guard let entryCost = Self.estimatedRetainedMetadataBytes(for: entry) else {
-                budgetExceeded = true
-                return
+        if sourceFilesystemKind == .udf {
+            guard let diagnosticCost = Self.estimatedRetainedMetadataBytes(for: sourceDiagnostics),
+                  diagnosticCost <= limits.maximumMetadataMemoryBytes else {
+                let failure = (ISOFilesystemReadStatus.unsupported, "UDF discovery diagnostics exceed the extraction inventory metadata budget.")
+                enumerationFailure = failure
+                return .failure(failure.0, failure.1)
             }
-            let (next, totalOverflow) = metadataBytes.addingReportingOverflow(entryCost)
-            if totalOverflow || next > self.limits.maximumMetadataMemoryBytes
-                || filesystemEntries.count >= self.limits.maximumInventoryEntries {
-                budgetExceeded = true
-                return
-            }
-            metadataBytes = next
-            filesystemEntries.append(entry)
+            metadataBytes = diagnosticCost
         }
-        guard result.status == .success else {
-            let message = result.message ?? "ISO filesystem enumeration did not complete."
-            enumerationFailure = (result.status, message)
-            return .failure(result.status, message)
+        let result: ISOFilesystemReadStatus
+        let resultMessage: String?
+        switch filesystemReader {
+        case let .iso9660(reader):
+            let isoResult = reader.enumerateEntries(cancellation: cancellation) { entry in
+                guard !budgetExceeded else { return }
+                guard let entryCost = Self.estimatedRetainedMetadataBytes(for: entry) else {
+                    budgetExceeded = true
+                    return
+                }
+                let (next, totalOverflow) = metadataBytes.addingReportingOverflow(entryCost)
+                if totalOverflow || next > self.limits.maximumMetadataMemoryBytes
+                    || filesystemEntries.count >= self.limits.maximumInventoryEntries {
+                    budgetExceeded = true
+                    return
+                }
+                metadataBytes = next
+                filesystemEntries.append(.iso9660(entry))
+            }
+            result = isoResult.status
+            resultMessage = isoResult.message
+            isoSelection = isoResult.selection
+        case let .udf(reader):
+            var retainedEntryCount = 0
+            let udfResult = reader.enumerateEntries(cancellation: cancellation) { entry in
+                guard let entryCost = Self.estimatedRetainedMetadataBytes(for: entry) else {
+                    throw ISOFilesystemFailure(.unsupported,
+                        "UDF inventory metadata estimate overflowed.")
+                }
+                let (next, overflow) = metadataBytes.addingReportingOverflow(entryCost)
+                guard !overflow,
+                      next <= self.limits.maximumMetadataMemoryBytes,
+                      retainedEntryCount < self.limits.maximumInventoryEntries else {
+                    throw ISOFilesystemFailure(.unsupported,
+                        "UDF extraction inventory resource limit was exceeded.")
+                }
+                metadataBytes = next
+                retainedEntryCount += 1
+            }
+            result = udfResult.status
+            resultMessage = udfResult.message
+            guard udfResult.status == .success else { break }
+            guard let entries = udfResult.value else {
+                let message = "UDF enumeration reported success without a complete entry inventory."
+                enumerationFailure = (.incomplete, message)
+                return .failure(.incomplete, message)
+            }
+            filesystemEntries = entries.map { .udf($0) }
+        }
+        guard result == .success else {
+            let message = resultMessage ?? "Filesystem enumeration did not complete."
+            enumerationFailure = (result, message)
+            return .failure(result, message)
         }
         guard !budgetExceeded else {
             let failure = (ISOFilesystemReadStatus.unsupported, "Extraction inventory resource limit was exceeded.")
@@ -161,7 +304,7 @@ final class ExtractionSourceSession {
             enumerationFailure = (.cancelled, message)
             return .failure(.cancelled, message)
         }
-        guard let selectionCost = Self.estimatedRetainedMetadataBytes(for: result.selection),
+        guard let selectionCost = Self.estimatedRetainedMetadataBytes(for: isoSelection),
               let nextMetadataBytes = Self.checkedAdd(metadataBytes, selectionCost),
               nextMetadataBytes <= limits.maximumMetadataMemoryBytes else {
             let failure = (ISOFilesystemReadStatus.unsupported,
@@ -173,32 +316,37 @@ final class ExtractionSourceSession {
         do {
             var modelEntries: [ExtractionInventoryEntry] = []
             modelEntries.reserveCapacity(filesystemEntries.count)
-            for entry in filesystemEntries {
-                let path = try ExtractionRelativePath(entry.pathString)
+            for trustedFile in filesystemEntries {
+                let pathString: String
                 let kind: ExtractionEntryKind
                 let size: UInt64
-                switch entry.type {
-                case .directory:
-                    kind = .directory
-                    size = 0
-                case .symbolicLink:
-                    kind = .symbolicLink
-                    size = entry.logicalSize
-                case .regularFile where entry.symbolicLinkTarget != nil:
-                    kind = .symbolicLink
-                    size = entry.logicalSize
-                case .regularFile:
-                    kind = .regularFile
-                    size = entry.logicalSize
+                switch trustedFile {
+                case let .iso9660(entry):
+                    pathString = entry.pathString
+                    switch entry.type {
+                    case .directory:
+                        kind = .directory; size = 0
+                    case .symbolicLink:
+                        kind = .symbolicLink; size = entry.logicalSize
+                    case .regularFile where entry.symbolicLinkTarget != nil:
+                        kind = .symbolicLink; size = entry.logicalSize
+                    case .regularFile:
+                        kind = .regularFile; size = entry.logicalSize
+                    }
+                case let .udf(entry):
+                    pathString = entry.pathString
+                    kind = entry.type == .directory ? .directory : .regularFile
+                    size = entry.type == .directory ? 0 : entry.logicalSize
                 }
+                let path = try ExtractionRelativePath(pathString)
                 modelEntries.append(try ExtractionInventoryEntry(path: path, kind: kind, logicalSizeBytes: size))
             }
             let request = try ExtractionRequest(inventory: modelEntries, limits: limits)
-            guard let view = result.selection?.view else {
+            if case .iso9660 = sourceFilesystemKind, isoSelection?.view == nil {
                 throw ISOFilesystemFailure(.incomplete, "ISO filesystem selection was not committed.")
             }
             let identifiers = filesystemEntries.map { _ in ExtractionEntryIdentifier(sessionID: sessionID) }
-            var internalFiles: [UUID: ISO9660FilesystemEntry] = [:]
+            var internalFiles: [UUID: TrustedFile] = [:]
             var publicEntries: [ExtractionSourceInventoryEntry] = []
             internalFiles.reserveCapacity(filesystemEntries.count)
             publicEntries.reserveCapacity(filesystemEntries.count)
@@ -207,9 +355,18 @@ final class ExtractionSourceSession {
                 internalFiles[identifier.value] = filesystemEntries[index]
                 publicEntries.append(ExtractionSourceInventoryEntry(identifier: identifier, entry: request.inventory[index]))
             }
+            let committedFilesystemKind: ExtractionSourceFilesystemKind
+            if case .iso9660 = sourceFilesystemKind {
+                guard let view = isoSelection?.view else {
+                    throw ISOFilesystemFailure(.incomplete, "ISO filesystem selection was not committed.")
+                }
+                committedFilesystemKind = .iso9660(view)
+            } else {
+                committedFilesystemKind = .udf
+            }
             let inventory = ExtractionSourceInventory(entries: publicEntries,
-                totalLogicalFileBytes: request.totalLogicalFileBytes, filesystemView: view,
-                diagnostics: result.selection?.diagnostics ?? [])
+                totalLogicalFileBytes: request.totalLogicalFileBytes, filesystemKind: committedFilesystemKind,
+                diagnostics: (isoSelection?.diagnostics ?? []) + (sourceFilesystemKind == .udf ? sourceDiagnostics : []))
             guard state == .active, !cancellation.isCancelled else {
                 let status: ISOFilesystemReadStatus = cancellation.isCancelled ? .cancelled : .incomplete
                 let message = cancellation.isCancelled
@@ -220,7 +377,7 @@ final class ExtractionSourceSession {
             }
             committedFiles = internalFiles
             committedInventory = inventory
-            committedSelection = result.selection
+            committedSelection = isoSelection
             if cancellation.isCancelled {
                 committedFiles.removeAll(keepingCapacity: false)
                 committedInventory = nil
@@ -229,14 +386,14 @@ final class ExtractionSourceSession {
                 enumerationFailure = (.cancelled, message)
                 return .failure(.cancelled, message)
             }
-            return .success(inventory, selection: result.selection)
+            return .success(inventory, selection: isoSelection)
         } catch let failure as ISOFilesystemFailure {
             enumerationFailure = (failure.status, failure.message)
             return .failure(failure.status, failure.message)
         } catch let error as ExtractionModelError {
             let status: ISOFilesystemReadStatus = error == .pathExceedsLimits || error == .inventoryExceedsLimit
                 ? .unsupported : .malformed
-            let message = "Validated ISO inventory was rejected: \(error)."
+            let message = "Validated filesystem inventory was rejected: \(error)."
             enumerationFailure = (status, message)
             return .failure(status, message)
         } catch {
@@ -258,25 +415,40 @@ final class ExtractionSourceSession {
         guard committedInventory != nil else { throw ExtractionSourceSessionError.enumerationNotCommitted }
         guard identifier.sessionID == sessionID else { throw ExtractionSourceSessionError.foreignEntryIdentifier }
         guard let entry = committedFiles[identifier.value] else { throw ExtractionSourceSessionError.unknownEntryIdentifier }
-        guard entry.type == .regularFile, entry.symbolicLinkTarget == nil else {
+        guard entry.isRegularFile else {
             throw ExtractionSourceSessionError.unsupportedEntryType
         }
         if cancellation.isCancelled { throw ExtractionCursorError.cancelled }
-        let validation = filesystemReader.readFileRange(entry, offset: 0, length: 0, cancellation: cancellation)
-        guard validation.status == .success else {
-            if validation.status == .cancelled { throw ExtractionCursorError.cancelled }
-            if validation.status == .incomplete {
+        try requireCurrentReaderLengthLocked(closeAfterUnlock: &closeReaderAfterUnlock)
+        let validation: (ISOFilesystemReadStatus, String?)
+        switch (filesystemReader, entry) {
+        case let (.iso9660(filesystem), .iso9660(isoEntry)):
+            let result = filesystem.readFileRange(isoEntry, offset: 0, length: 0, cancellation: cancellation)
+            validation = (result.status, result.message)
+        case let (.udf(filesystem), .udf(udfEntry)):
+            let result = filesystem.validateFileForExtraction(udfEntry, cancellation: cancellation)
+            validation = (result.status, result.message)
+        default:
+            throw ExtractionSourceSessionError.unknownEntryIdentifier
+        }
+        guard validation.0 == .success else {
+            if validation.0 == .cancelled { throw ExtractionCursorError.cancelled }
+            if validation.0 == .incomplete {
                 closeReaderAfterUnlock = invalidateLocked()
                 throw ExtractionSourceSessionError.sourceIdentityChanged
             }
-            throw ExtractionSourceSessionError.fileEntryRejected(validation.status,
-                validation.message ?? "File extent validation failed.")
+            throw ExtractionSourceSessionError.fileEntryRejected(validation.0,
+                validation.1 ?? "File extent validation failed.")
         }
         guard state == .active else { throw ExtractionSourceSessionError.invalidated }
         guard cursorStates.count < limits.maximumInventoryEntries else {
             throw ExtractionSourceSessionError.cursorLimitExceeded
         }
         let cursorIdentifier = ExtractionCursorIdentifier()
+        guard Self.cursorExtentCount(for: entry) <= limits.maximumExtentCount else {
+            throw ExtractionSourceSessionError.fileEntryRejected(.unsupported,
+                "The extraction entry exceeds the configured extent limit.")
+        }
         cursorStates[cursorIdentifier.value] = CursorState(entryID: identifier.value, logicalSize: entry.logicalSize)
         return ExtractionFileCursor(session: self, identifier: cursorIdentifier)
     }
@@ -353,8 +525,9 @@ final class ExtractionSourceSession {
         }
         guard !cancellation.isCancelled else { throw ExtractionCursorError.cancelled }
         try requireCurrentReaderLengthLocked(closeAfterUnlock: &closeReaderAfterUnlock)
+        let extentCount = Self.cursorExtentCount(for: entry)
         guard cursor.logicalPosition <= entry.logicalSize,
-              cursor.extentIndex >= 0, cursor.extentIndex <= entry.extents.count else {
+              cursor.extentIndex >= 0, cursor.extentIndex <= extentCount else {
             throw ExtractionCursorError.invalidExtentCoverage
         }
         let (expectedPosition, positionOverflow) = cursor.extentLogicalStart.addingReportingOverflow(cursor.extentOffset)
@@ -370,44 +543,58 @@ final class ExtractionSourceSession {
         output.reserveCapacity(requestedBytes)
         var remaining = min(UInt64(requestedBytes), entry.logicalSize - cursor.logicalPosition)
         let availableSource = min(totalByteCount, reader.expectedByteCount ?? totalByteCount)
-        let selectedVolume = entry.sourceVolume
-        guard let selectedVolume else { throw ExtractionCursorError.sourceChanged }
-        let (volumeBytes, volumeOverflow) = UInt64(selectedVolume.volumeSpaceSizeInBlocks)
-            .multipliedReportingOverflow(by: 2048)
-        guard !volumeOverflow else { throw ExtractionCursorError.invalidExtentCoverage }
+        let sourceUpperBound: UInt64
+        switch entry {
+        case let .iso9660(isoEntry):
+            guard let selectedVolume = isoEntry.sourceVolume else { throw ExtractionCursorError.sourceChanged }
+            let (volumeBytes, overflow) = UInt64(selectedVolume.volumeSpaceSizeInBlocks)
+                .multipliedReportingOverflow(by: 2048)
+            guard !overflow else { throw ExtractionCursorError.invalidExtentCoverage }
+            sourceUpperBound = min(volumeBytes, availableSource)
+        case .udf:
+            sourceUpperBound = availableSource
+        }
 
         while remaining > 0 {
             guard !cancellation.isCancelled else { throw ExtractionCursorError.cancelled }
             try requireCurrentReaderLengthLocked(closeAfterUnlock: &closeReaderAfterUnlock)
-            while cursor.extentIndex < entry.extents.count
-                && cursor.extentOffset == entry.extents[cursor.extentIndex].byteLength {
-                let (nextStart, startOverflow) = cursor.extentLogicalStart
-                    .addingReportingOverflow(entry.extents[cursor.extentIndex].byteLength)
+            while cursor.extentIndex < extentCount,
+                  let currentExtent = Self.cursorExtent(for: entry, at: cursor.extentIndex),
+                  cursor.extentOffset == currentExtent.byteLength {
+                let (nextStart, startOverflow) = cursor.extentLogicalStart.addingReportingOverflow(currentExtent.byteLength)
                 guard !startOverflow else { throw ExtractionCursorError.invalidExtentCoverage }
                 cursor.extentLogicalStart = nextStart
                 cursor.extentIndex += 1
                 cursor.extentOffset = 0
             }
-            guard cursor.extentIndex < entry.extents.count else { throw ExtractionCursorError.invalidExtentCoverage }
-            let extent = entry.extents[cursor.extentIndex]
+            guard cursor.extentIndex < extentCount,
+                  let extent = Self.cursorExtent(for: entry, at: cursor.extentIndex) else {
+                throw ExtractionCursorError.invalidExtentCoverage
+            }
             guard cursor.extentOffset <= extent.byteLength else { throw ExtractionCursorError.invalidExtentCoverage }
             let take = min(remaining, extent.byteLength - cursor.extentOffset)
             guard take > 0, take <= UInt64(requestedBytes) else { throw ExtractionCursorError.invalidExtentCoverage }
-            let (physical, addOverflow) = extent.byteOffset.addingReportingOverflow(cursor.extentOffset)
-            let (physicalEnd, endOverflow) = physical.addingReportingOverflow(take)
-            guard !addOverflow, !endOverflow, physicalEnd <= volumeBytes, physicalEnd <= availableSource else {
-                throw ExtractionCursorError.sourceChanged
-            }
-            let slice: Data?
-            do { slice = try reader.readSlice(at: physical, length: Int(take)) }
-            catch {
+            if let extentOffset = extent.sourceOffset {
+                let (physical, addOverflow) = extentOffset.addingReportingOverflow(cursor.extentOffset)
+                let (physicalEnd, endOverflow) = physical.addingReportingOverflow(take)
+                guard !addOverflow, !endOverflow, physicalEnd <= sourceUpperBound else {
+                    throw ExtractionCursorError.sourceChanged
+                }
+                let slice: Data?
+                do { slice = try reader.readSlice(at: physical, length: Int(take)) }
+                catch {
+                    try requireCurrentReaderLengthLocked(closeAfterUnlock: &closeReaderAfterUnlock)
+                    throw cancellation.isCancelled ? ExtractionCursorError.cancelled : ExtractionCursorError.sourceRead(error.localizedDescription)
+                }
                 try requireCurrentReaderLengthLocked(closeAfterUnlock: &closeReaderAfterUnlock)
-                throw cancellation.isCancelled ? ExtractionCursorError.cancelled : ExtractionCursorError.sourceRead(error.localizedDescription)
+                guard !cancellation.isCancelled else { throw ExtractionCursorError.cancelled }
+                guard let slice, slice.count == Int(take) else { throw ExtractionCursorError.shortRead }
+                output.append(slice)
+            } else {
+                guard !cancellation.isCancelled else { throw ExtractionCursorError.cancelled }
+                guard let zeroCount = Int(exactly: take) else { throw ExtractionCursorError.invalidExtentCoverage }
+                output.append(contentsOf: repeatElement(UInt8(0), count: zeroCount))
             }
-            try requireCurrentReaderLengthLocked(closeAfterUnlock: &closeReaderAfterUnlock)
-            guard !cancellation.isCancelled else { throw ExtractionCursorError.cancelled }
-            guard let slice, slice.count == Int(take) else { throw ExtractionCursorError.shortRead }
-            output.append(slice)
             let (nextExtentOffset, extentOverflow) = cursor.extentOffset.addingReportingOverflow(take)
             let (nextPosition, positionOverflow) = cursor.logicalPosition.addingReportingOverflow(take)
             guard !extentOverflow, !positionOverflow else { throw ExtractionCursorError.invalidExtentCoverage }
@@ -452,6 +639,50 @@ final class ExtractionSourceSession {
         }
     }
 
+    private static func cursorExtentCount(for file: TrustedFile) -> Int {
+        switch file {
+        case let .iso9660(entry): return entry.extents.count
+        case let .udf(entry):
+            switch entry.allocation {
+            case .embedded: return 1
+            case let .recorded(extents): return extents.count
+            case let .extents(extents): return extents.count
+            }
+        }
+    }
+
+    /// O(1) lookup at the session-owned current extent index. The cursor never rescans
+    /// earlier extents as it advances.
+    private static func cursorExtent(for file: TrustedFile, at index: Int) -> CursorExtent? {
+        guard index >= 0 else { return nil }
+        switch file {
+        case let .iso9660(entry):
+            guard entry.extents.indices.contains(index) else { return nil }
+            let extent = entry.extents[index]
+            return CursorExtent(byteLength: extent.byteLength, sourceOffset: extent.byteOffset)
+        case let .udf(entry):
+            switch entry.allocation {
+            case let .embedded(byteOffset, byteLength):
+                guard index == 0 else { return nil }
+                return CursorExtent(byteLength: UInt64(byteLength), sourceOffset: byteOffset)
+            case let .recorded(extents):
+                guard extents.indices.contains(index) else { return nil }
+                let extent = extents[index]
+                return CursorExtent(byteLength: UInt64(extent.byteLength), sourceOffset: extent.byteOffset)
+            case let .extents(extents):
+                guard extents.indices.contains(index) else { return nil }
+                switch extents[index] {
+                case let .recorded(extent):
+                    return CursorExtent(byteLength: UInt64(extent.byteLength), sourceOffset: extent.byteOffset)
+                case let .allocatedButUnrecorded(extent):
+                    return CursorExtent(byteLength: UInt64(extent.byteLength), sourceOffset: nil)
+                case let .unallocated(length):
+                    return CursorExtent(byteLength: UInt64(length), sourceOffset: nil)
+                }
+            }
+        }
+    }
+
     private static func estimatedRetainedMetadataBytes(for entry: ISO9660FilesystemEntry) -> UInt64? {
         // Deliberately conservative estimate for the retained ISO entry plus the public
         // inventory copy, path strings/components, UUID/dictionary slots and array capacity.
@@ -486,6 +717,45 @@ final class ExtractionSourceSession {
             guard let volumeNameBytes = multiplied(UInt64(sourceVolume.volumeIdentifier.utf8.count), by: 2),
                   let withVolumeName = checkedAdd(total, volumeNameBytes),
                   let next = checkedAdd(withVolumeName, 128) else { return nil }
+            total = next
+        }
+        return total
+    }
+
+    private static func estimatedRetainedMetadataBytes(for entry: UDFFilesystemEntry) -> UInt64? {
+        // Conservative estimate covering retained UDF path components, allocation arrays,
+        // ICB/provenance fields, internal dictionary storage and the public inventory copy.
+        // This is an estimated metadata budget, not an exact process-memory limit.
+        var total: UInt64 = 320
+        for component in entry.path {
+            guard let text = checkedAdd(UInt64(component.utf8.count), 96),
+                  let next = checkedAdd(total, text) else { return nil }
+            total = next
+        }
+        guard let pathBytes = checkedAdd(UInt64(entry.pathString.utf8.count), 96),
+              let withPath = checkedAdd(total, pathBytes) else { return nil }
+        total = withPath
+        let extentCount: UInt64
+        switch entry.allocation {
+        case .embedded:
+            extentCount = 1
+            guard let next = checkedAdd(total, 64) else { return nil }
+            total = next
+        case let .recorded(extents):
+            extentCount = UInt64(extents.count)
+        case let .extents(extents):
+            extentCount = UInt64(extents.count)
+        }
+        let (extentCost, overflow) = extentCount.multipliedReportingOverflow(by: 144)
+        guard !overflow, let next = checkedAdd(total, extentCost) else { return nil }
+        return next
+    }
+
+    private static func estimatedRetainedMetadataBytes(for diagnostics: [String]) -> UInt64? {
+        var total: UInt64 = 128
+        for diagnostic in diagnostics {
+            guard let cost = checkedAdd(UInt64(diagnostic.utf8.count), 96),
+                  let next = checkedAdd(total, cost) else { return nil }
             total = next
         }
         return total
