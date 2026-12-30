@@ -36,14 +36,19 @@ struct ExtractionRelativePath: Equatable, Hashable, Sendable {
     var depth: Int { components.count }
     var utf8Length: Int { value.utf8.count }
 
-    init(_ value: String) throws {
+    init(_ value: String, maximumDepth: Int = 1_024, maximumUTF8Bytes: Int = 32_768) throws {
         let pieces = value.split(separator: "/", omittingEmptySubsequences: false)
         guard !value.isEmpty, !value.hasPrefix("/"), !value.hasSuffix("/"),
               !value.contains("\\"), !value.contains(":"),
               pieces.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }),
-              !value.unicodeScalars.contains(where: { $0.value == 0 || $0.value < 0x20 || $0.value == 0x7f }),
-              value.utf8.count <= 32_768, pieces.count <= 1_024 else {
+              !value.unicodeScalars.contains(where: {
+                  $0.value <= 0x1f || (0x7f...0x9f).contains($0.value)
+              }) else {
             throw ExtractionModelError.invalidRelativePath
+        }
+        guard maximumDepth > 0, maximumUTF8Bytes > 0,
+              value.utf8.count <= maximumUTF8Bytes, pieces.count <= maximumDepth else {
+            throw ExtractionModelError.pathExceedsLimits
         }
         self.value = value
         self.components = pieces.map(String.init)
@@ -70,8 +75,11 @@ struct ExtractionInventoryEntry: Equatable, Sendable {
         self.logicalSizeBytes = logicalSizeBytes
     }
 
-    init(path: String, kind: ExtractionEntryKind, logicalSizeBytes: UInt64) throws {
-        try self.init(path: ExtractionRelativePath(path), kind: kind, logicalSizeBytes: logicalSizeBytes)
+    init(path: String, kind: ExtractionEntryKind, logicalSizeBytes: UInt64,
+         maximumPathDepth: Int = 1_024, maximumPathLength: Int = 32_768) throws {
+        try self.init(path: ExtractionRelativePath(path, maximumDepth: maximumPathDepth,
+                                                   maximumUTF8Bytes: maximumPathLength),
+                      kind: kind, logicalSizeBytes: logicalSizeBytes)
     }
 }
 

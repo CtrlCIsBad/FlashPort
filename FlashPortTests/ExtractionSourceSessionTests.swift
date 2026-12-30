@@ -135,6 +135,72 @@ final class ExtractionSourceSessionTests: XCTestCase {
         XCTAssertNil(invalid.value)
     }
 
+    func testExtractionReadyInventoryRequiresCommitAndPreservesTrustedIdentifiers() throws {
+        let image = makeImage(includeDirectory: true)
+        let session = try makeSession(image)
+        XCTAssertEqual(session.validatedExtractionInventory(cancellation: InspectionCancellationToken()).status, .incomplete)
+
+        let cancelledSession = try makeSession(makeImage())
+        let cancelledToken = InspectionCancellationToken()
+        cancelledToken.cancel()
+        XCTAssertEqual(cancelledSession.enumerate(cancellation: cancelledToken).status, .cancelled)
+        XCTAssertEqual(cancelledSession.validatedExtractionInventory(cancellation: InspectionCancellationToken()).status,
+                       .cancelled)
+
+        let source = try XCTUnwrap(session.enumerate(cancellation: InspectionCancellationToken()).value)
+        let validated = session.validatedExtractionInventory(cancellation: InspectionCancellationToken())
+        XCTAssertEqual(validated.status, .success, validated.message ?? "")
+        let ready = try XCTUnwrap(validated.value)
+        XCTAssertEqual(ready.totalLogicalFileBytes, source.totalLogicalFileBytes)
+        XCTAssertEqual(Set(ready.entries.map(\.identifier)), Set(source.entries.map(\.identifier)))
+        let paths = ready.entries.map(\.entry.path.value)
+        XCTAssertEqual(paths, paths.sorted(), "Root entries should have deterministic source-path ordering.")
+
+        let cancelled = InspectionCancellationToken()
+        cancelled.cancel()
+        XCTAssertEqual(session.validatedExtractionInventory(cancellation: cancelled).status, .cancelled)
+        session.invalidate()
+        XCTAssertEqual(session.validatedExtractionInventory(cancellation: InspectionCancellationToken()).status, .incomplete)
+    }
+
+    func testReadyInventoryRejectsChangedSourceLength() throws {
+        let image = makeImage()
+        let reader = SliceReader(image)
+        let report = ISOStructureParser.parse(
+            headerData: image, totalByteCount: UInt64(image.count))
+        let session = try ExtractionSourceSession(
+            reader: reader, report: report,
+            totalByteCount: UInt64(image.count))
+
+        XCTAssertEqual(session.enumerate(
+            cancellation: InspectionCancellationToken()).status, .success)
+
+        reader.expectedOverride = UInt64(image.count) - 1
+
+        let result = session.validatedExtractionInventory(
+            cancellation: InspectionCancellationToken())
+        XCTAssertEqual(result.status, .incomplete)
+        XCTAssertNil(result.value)
+
+        XCTAssertEqual(session.enumerate(
+            cancellation: InspectionCancellationToken()).status, .incomplete)
+    }
+
+    func testDegradedISOViewIsNeverCommittedForExtraction() throws {
+        var image = makeImage(joliet: true)
+        let supplementaryOffset = 32_768 + block
+        put16(4096, &image, supplementaryOffset + 128)
+        put16BE(4096, &image, supplementaryOffset + 130)
+        let report = ISOStructureParser.parse(headerData: image, totalByteCount: UInt64(image.count))
+        XCTAssertTrue(report.supplementaryVolumeDescriptors.contains { $0.status == .malformed })
+        let session = try ExtractionSourceSession(reader: SliceReader(image), report: report,
+                                                  totalByteCount: UInt64(image.count))
+        let result = session.enumerate(cancellation: InspectionCancellationToken())
+        XCTAssertEqual(result.status, .unsupported)
+        XCTAssertNil(result.value)
+        XCTAssertEqual(session.validatedExtractionInventory(cancellation: InspectionCancellationToken()).status, .unsupported)
+    }
+
     func testInventoryLimitDiscardsCollectedEntries() throws {
         var filesystemLimits = ISOFilesystemLimits.default
         filesystemLimits.maximumEntryCount = 2
@@ -347,6 +413,9 @@ final class ExtractionSourceSessionTests: XCTestCase {
         XCTAssertThrowsError(try session.makeFileCursor(for: link.identifier, cancellation: InspectionCancellationToken())) {
             XCTAssertEqual($0 as? ExtractionSourceSessionError, .unsupportedEntryType)
         }
+        let validated = session.validatedExtractionInventory(cancellation: InspectionCancellationToken())
+        XCTAssertEqual(validated.status, .unsupported)
+        XCTAssertNil(validated.value)
     }
 
     func testCoherentJolietSelectionIsPreservedBySessionInventory() throws {

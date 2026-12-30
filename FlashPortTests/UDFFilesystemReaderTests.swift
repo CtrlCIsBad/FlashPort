@@ -432,6 +432,11 @@ final class UDFFilesystemReaderTests: XCTestCase {
         let inventory = try XCTUnwrap(session.enumerate(cancellation: InspectionCancellationToken()).value)
         XCTAssertEqual(inventory.filesystemKind, .udf)
         XCTAssertNil(inventory.filesystemView)
+        let extractionReady = try XCTUnwrap(session.validatedExtractionInventory(
+            cancellation: InspectionCancellationToken()).value)
+        let readyPaths = extractionReady.entries.map(\.entry.path.value)
+        XCTAssertLessThan(try XCTUnwrap(readyPaths.firstIndex(of: "child")),
+                          try XCTUnwrap(readyPaths.firstIndex(of: "child/水")))
         let recorded = try XCTUnwrap(inventory.entries.first { $0.entry.path.value == "file;1" })
         let embedded = try XCTUnwrap(inventory.entries.first { $0.entry.path.value == "child/水" })
         let empty = try XCTUnwrap(inventory.entries.first { $0.entry.path.value == "empty" })

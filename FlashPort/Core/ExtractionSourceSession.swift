@@ -294,6 +294,13 @@ final class ExtractionSourceSession {
             enumerationFailure = (result, message)
             return .failure(result, message)
         }
+        guard sourceFilesystemKind == .udf || isoSelection?.isDegraded == false else {
+            let message = isoSelection == nil
+                ? "ISO filesystem selection was not committed."
+                : "The selected ISO filesystem view is degraded and cannot be used for extraction."
+            enumerationFailure = (.unsupported, message)
+            return .failure(.unsupported, message)
+        }
         guard !budgetExceeded else {
             let failure = (ISOFilesystemReadStatus.unsupported, "Extraction inventory resource limit was exceeded.")
             enumerationFailure = failure
@@ -317,29 +324,7 @@ final class ExtractionSourceSession {
             var modelEntries: [ExtractionInventoryEntry] = []
             modelEntries.reserveCapacity(filesystemEntries.count)
             for trustedFile in filesystemEntries {
-                let pathString: String
-                let kind: ExtractionEntryKind
-                let size: UInt64
-                switch trustedFile {
-                case let .iso9660(entry):
-                    pathString = entry.pathString
-                    switch entry.type {
-                    case .directory:
-                        kind = .directory; size = 0
-                    case .symbolicLink:
-                        kind = .symbolicLink; size = entry.logicalSize
-                    case .regularFile where entry.symbolicLinkTarget != nil:
-                        kind = .symbolicLink; size = entry.logicalSize
-                    case .regularFile:
-                        kind = .regularFile; size = entry.logicalSize
-                    }
-                case let .udf(entry):
-                    pathString = entry.pathString
-                    kind = entry.type == .directory ? .directory : .regularFile
-                    size = entry.type == .directory ? 0 : entry.logicalSize
-                }
-                let path = try ExtractionRelativePath(pathString)
-                modelEntries.append(try ExtractionInventoryEntry(path: path, kind: kind, logicalSizeBytes: size))
+                modelEntries.append(try Self.inventoryEntry(for: trustedFile))
             }
             let request = try ExtractionRequest(inventory: modelEntries, limits: limits)
             if case .iso9660 = sourceFilesystemKind, isoSelection?.view == nil {
@@ -397,10 +382,102 @@ final class ExtractionSourceSession {
             enumerationFailure = (status, message)
             return .failure(status, message)
         } catch {
-            let message = "Validated ISO inventory could not be represented safely."
+            let message = "Validated filesystem inventory could not be represented safely."
             enumerationFailure = (.malformed, message)
             return .failure(.malformed, message)
         }
+    }
+
+    /// Returns a fully validated immutable extraction view only from this active session's
+    /// committed inventory and private entry table.
+    func validatedExtractionInventory(cancellation: InspectionCancellationToken)
+        -> ISOFilesystemReadResult<ExtractionReadyInventory> {
+        lock.lock()
+        var closeReaderAfterUnlock = false
+        defer {
+            lock.unlock()
+            if closeReaderAfterUnlock { reader.close() }
+        }
+        guard state == .active else {
+            return .failure(.incomplete, ExtractionInventoryValidationError.sourceNotCommitted.message)
+        }
+        guard !cancellation.isCancelled else {
+            return .failure(.cancelled, ExtractionInventoryValidationError.cancelled.message)
+        }
+        do {
+            try requireCurrentReaderLengthLocked(closeAfterUnlock: &closeReaderAfterUnlock)
+        } catch {
+            return .failure(.incomplete, "The source length changed before extraction inventory validation.")
+        }
+        if let enumerationFailure {
+            return .failure(enumerationFailure.0, enumerationFailure.1)
+        }
+        guard let inventory = committedInventory else {
+            return .failure(.incomplete, ExtractionInventoryValidationError.sourceNotCommitted.message)
+        }
+        if case .iso9660 = inventory.filesystemKind, committedSelection?.isDegraded == true {
+            return .failure(.unsupported, ExtractionInventoryValidationError.degradedSource.message)
+        }
+        guard inventory.entries.count == committedFiles.count else {
+            return .failure(.malformed, ExtractionInventoryValidationError.inconsistentSourceInventory.message)
+        }
+        var seenIdentifiers = Set<UUID>()
+        for sourceEntry in inventory.entries {
+            guard !cancellation.isCancelled else {
+                return .failure(.cancelled, ExtractionInventoryValidationError.cancelled.message)
+            }
+            guard sourceEntry.identifier.sessionID == sessionID,
+                  seenIdentifiers.insert(sourceEntry.identifier.value).inserted,
+                  let trustedFile = committedFiles[sourceEntry.identifier.value],
+                  let trustedEntry = try? Self.inventoryEntry(for: trustedFile),
+                  trustedEntry == sourceEntry.entry else {
+                return .failure(.incomplete, ExtractionInventoryValidationError.foreignOrStaleIdentifier.message)
+            }
+        }
+        do {
+            let validated = try ExtractionInventoryValidator.validate(inventory, limits: limits,
+                                                                       cancellation: cancellation,
+                                                                       sessionID: sessionID)
+            guard state == .active, !cancellation.isCancelled else {
+                let error = cancellation.isCancelled
+                    ? ExtractionInventoryValidationError.cancelled
+                    : ExtractionInventoryValidationError.sourceNotCommitted
+                return .failure(error.status, error.message)
+            }
+            do {
+                try requireCurrentReaderLengthLocked(closeAfterUnlock: &closeReaderAfterUnlock)
+            } catch {
+                return .failure(.incomplete, "The source length changed during extraction inventory validation.")
+            }
+            return .success(validated, selection: committedSelection)
+        } catch let error as ExtractionInventoryValidationError {
+            return .failure(error.status, error.message)
+        } catch {
+            return .failure(.malformed, "Extraction inventory validation failed safely.")
+        }
+    }
+
+    private static func inventoryEntry(for trustedFile: TrustedFile) throws -> ExtractionInventoryEntry {
+        let path: String
+        let kind: ExtractionEntryKind
+        let size: UInt64
+        switch trustedFile {
+        case let .iso9660(entry):
+            path = entry.pathString
+            switch entry.type {
+            case .directory: kind = .directory; size = 0
+            case .symbolicLink: kind = .symbolicLink; size = entry.logicalSize
+            case .regularFile where entry.symbolicLinkTarget != nil:
+                kind = .symbolicLink; size = entry.logicalSize
+            case .regularFile: kind = .regularFile; size = entry.logicalSize
+            }
+        case let .udf(entry):
+            path = entry.pathString
+            kind = entry.type == .directory ? .directory : .regularFile
+            size = entry.type == .directory ? 0 : entry.logicalSize
+        }
+        return try ExtractionInventoryEntry(path: path, kind: kind, logicalSizeBytes: size,
+            maximumPathDepth: Int.max, maximumPathLength: Int.max)
     }
 
     func makeFileCursor(for identifier: ExtractionEntryIdentifier,

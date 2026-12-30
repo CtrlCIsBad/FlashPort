@@ -43,6 +43,11 @@ final class ExtractionModelsTests: XCTestCase {
         XCTAssertThrowsError(try ExtractionRelativePath("../escape"))
         XCTAssertThrowsError(try ExtractionRelativePath("/absolute"))
         XCTAssertThrowsError(try ExtractionRelativePath("a//b"))
+        XCTAssertThrowsError(try ExtractionRelativePath("a/"))
+        XCTAssertThrowsError(try ExtractionRelativePath("a\\b"))
+        XCTAssertThrowsError(try ExtractionRelativePath("a:b"))
+        XCTAssertThrowsError(try ExtractionRelativePath("a/\u{0085}b"))
+        XCTAssertThrowsError(try ExtractionRelativePath("a/\u{0000}b"))
         XCTAssertThrowsError(try ExtractionInventoryEntry(path: "dir", kind: .directory, logicalSizeBytes: 1))
         XCTAssertThrowsError(try ExtractionRequest(inventory: [
             .init(path: "same", kind: .regularFile, logicalSizeBytes: 0),
@@ -78,6 +83,161 @@ final class ExtractionModelsTests: XCTestCase {
         XCTAssertThrowsError(try ExtractionRequest(inventory: [tooLong],
             limits: ExtractionResourceLimits(filesystemLimits: small))) {
             XCTAssertEqual($0 as? ExtractionModelError, .pathExceedsLimits)
+        }
+    }
+
+    func testCentralInventoryValidationOrdersParentsAndPreservesSourceNames() throws {
+        let sessionID = UUID()
+        let entries = try [
+            extractionEntry(sessionID, "boot/loader/loader.conf", .regularFile, 7),
+            extractionEntry(sessionID, "boot/kernel", .regularFile, 11),
+            extractionEntry(sessionID, "boot/loader", .directory, 0),
+            extractionEntry(sessionID, "boot", .directory, 0)
+        ]
+        let source = ExtractionSourceInventory(entries: entries, totalLogicalFileBytes: 18,
+            filesystemKind: .iso9660(.rockRidge), diagnostics: [])
+        let validated = try ExtractionInventoryValidator.validate(source, limits: .standard,
+            cancellation: InspectionCancellationToken())
+        XCTAssertEqual(validated.sessionID, sessionID)
+        XCTAssertEqual(validated.filesystemKind, .iso9660(.rockRidge))
+        XCTAssertEqual(validated.totalLogicalFileBytes, 18)
+        XCTAssertEqual(validated.entries.map(\.entry.path.value), [
+            "boot", "boot/kernel", "boot/loader", "boot/loader/loader.conf"
+        ])
+        XCTAssertEqual(validated.entries.map(\.identifier.sessionID), Array(repeating: sessionID, count: 4))
+    }
+
+    func testCentralInventoryValidationRejectsPathCollisionsAndTreeConflicts() throws {
+        let sessionID = UUID()
+        assertValidationFailure([
+            try extractionEntry(sessionID, "same", .regularFile, 1),
+            try extractionEntry(sessionID, "same", .regularFile, 1)
+        ], .duplicatePath)
+        assertValidationFailure([
+            try extractionEntry(sessionID, "same", .directory, 0),
+            try extractionEntry(sessionID, "same", .regularFile, 0)
+        ], .fileDirectoryConflict)
+        assertValidationFailure([
+            try extractionEntry(sessionID, "Boot/one", .regularFile, 0),
+            try extractionEntry(sessionID, "boot/two", .regularFile, 0),
+            try extractionEntry(sessionID, "Boot", .directory, 0),
+            try extractionEntry(sessionID, "boot", .directory, 0)
+        ], .pathCollision)
+        assertValidationFailure([
+            try extractionEntry(sessionID, "café", .regularFile, 0),
+            try extractionEntry(sessionID, "cafe\u{301}", .regularFile, 0)
+        ], .pathCollision)
+        assertValidationFailure([
+            try extractionEntry(sessionID, "parent", .regularFile, 0),
+            try extractionEntry(sessionID, "parent/child", .regularFile, 0)
+        ], .ancestorIsFile)
+        assertValidationFailure([
+            try extractionEntry(sessionID, "missing/child", .regularFile, 0)
+        ], .missingParentDirectory)
+    }
+
+    func testCentralInventoryValidationRejectsUnsupportedTypesAndConfiguredLimits() throws {
+        let sessionID = UUID()
+        assertValidationFailure([
+            try extractionEntry(sessionID, "link", .symbolicLink, 0)
+        ], .unsupportedEntryType)
+
+        var pathLimited = ISOFilesystemLimits.default
+        pathLimited.maximumPathLength = 4
+        let limits = try ExtractionResourceLimits(filesystemLimits: pathLimited)
+        let pathSource = ExtractionSourceInventory(entries: [
+            try extractionEntry(sessionID, "long-name", .regularFile, 0)
+        ], totalLogicalFileBytes: 0, filesystemKind: .udf, diagnostics: [])
+        XCTAssertThrowsError(try ExtractionInventoryValidator.validate(pathSource, limits: limits,
+            cancellation: InspectionCancellationToken())) {
+            XCTAssertEqual($0 as? ExtractionInventoryValidationError, .pathExceedsLimits)
+        }
+
+        var depthLimited = ISOFilesystemLimits.default
+        depthLimited.maximumDepth = 1
+        let shallowLimits = try ExtractionResourceLimits(filesystemLimits: depthLimited)
+        let deepSource = ExtractionSourceInventory(entries: [
+            try extractionEntry(sessionID, "one/two", .regularFile, 0)
+        ], totalLogicalFileBytes: 0, filesystemKind: .udf, diagnostics: [])
+        XCTAssertThrowsError(try ExtractionInventoryValidator.validate(deepSource, limits: shallowLimits,
+            cancellation: InspectionCancellationToken())) {
+            XCTAssertEqual($0 as? ExtractionInventoryValidationError, .pathExceedsLimits)
+        }
+
+        var metadataLimited = ISOFilesystemLimits.default
+        metadataLimited.maximumMetadataBytes = 1
+        let smallBudget = try ExtractionResourceLimits(filesystemLimits: metadataLimited)
+        XCTAssertThrowsError(try ExtractionInventoryValidator.validate(pathSource, limits: smallBudget,
+            cancellation: InspectionCancellationToken())) {
+            XCTAssertEqual($0 as? ExtractionInventoryValidationError, .resourceLimitExceeded)
+        }
+
+        var countLimited = ISOFilesystemLimits.default
+        countLimited.maximumEntryCount = 1
+        let entryLimit = try ExtractionResourceLimits(filesystemLimits: countLimited)
+        let tooMany = ExtractionSourceInventory(entries: [
+            try extractionEntry(sessionID, "one", .regularFile, 0),
+            try extractionEntry(sessionID, "two", .regularFile, 0)
+        ], totalLogicalFileBytes: 0, filesystemKind: .iso9660(.primary), diagnostics: [])
+        XCTAssertThrowsError(try ExtractionInventoryValidator.validate(tooMany, limits: entryLimit,
+            cancellation: InspectionCancellationToken())) {
+            XCTAssertEqual($0 as? ExtractionInventoryValidationError, .resourceLimitExceeded)
+        }
+    }
+
+    func testCentralInventoryValidationChecksCancellationTotalsAndEmptyInventory() throws {
+        let sessionID = UUID()
+        let empty = ExtractionSourceInventory(entries: [], totalLogicalFileBytes: 0,
+            filesystemKind: .udf, diagnostics: [])
+        XCTAssertTrue(try ExtractionInventoryValidator.validate(empty, limits: .standard,
+            cancellation: InspectionCancellationToken(), sessionID: sessionID).entries.isEmpty)
+        let cancelled = InspectionCancellationToken()
+        cancelled.cancel()
+        XCTAssertThrowsError(try ExtractionInventoryValidator.validate(empty, limits: .standard,
+            cancellation: cancelled)) {
+            XCTAssertEqual($0 as? ExtractionInventoryValidationError, .cancelled)
+        }
+
+        assertValidationFailure([
+            try extractionEntry(sessionID, "huge-a", .regularFile, UInt64.max),
+            try extractionEntry(sessionID, "huge-b", .regularFile, 1)
+        ], .arithmeticOverflow)
+        let mismatched = ExtractionSourceInventory(entries: [
+            try extractionEntry(sessionID, "one", .regularFile, 1)
+        ], totalLogicalFileBytes: 2, filesystemKind: .iso9660(.primary), diagnostics: [])
+        XCTAssertThrowsError(try ExtractionInventoryValidator.validate(mismatched, limits: .standard,
+            cancellation: InspectionCancellationToken())) {
+            XCTAssertEqual($0 as? ExtractionInventoryValidationError, .inconsistentSourceInventory)
+        }
+        let foreign = ExtractionSourceInventory(entries: [
+            try extractionEntry(sessionID, "owner", .regularFile, 0),
+            try extractionEntry(UUID(), "foreign", .regularFile, 0)
+        ], totalLogicalFileBytes: 0, filesystemKind: .udf, diagnostics: [])
+        XCTAssertThrowsError(try ExtractionInventoryValidator.validate(foreign, limits: .standard,
+            cancellation: InspectionCancellationToken(), sessionID: sessionID)) {
+            XCTAssertEqual($0 as? ExtractionInventoryValidationError, .foreignOrStaleIdentifier)
+        }
+    }
+
+    private func extractionEntry(_ sessionID: UUID, _ path: String, _ kind: ExtractionEntryKind,
+                                 _ bytes: UInt64) throws -> ExtractionSourceInventoryEntry {
+        ExtractionSourceInventoryEntry(identifier: ExtractionEntryIdentifier(sessionID: sessionID),
+            entry: try ExtractionInventoryEntry(path: path, kind: kind, logicalSizeBytes: bytes))
+    }
+
+    private func assertValidationFailure(_ entries: [ExtractionSourceInventoryEntry],
+                                         _ expected: ExtractionInventoryValidationError,
+                                         file: StaticString = #filePath, line: UInt = #line) {
+        let total = entries.reduce(UInt64(0)) { partial, value in
+            guard value.entry.kind == .regularFile else { return partial }
+            let (sum, overflow) = partial.addingReportingOverflow(value.entry.logicalSizeBytes)
+            return overflow ? UInt64.max : sum
+        }
+        let source = ExtractionSourceInventory(entries: entries, totalLogicalFileBytes: total,
+            filesystemKind: .iso9660(.primary), diagnostics: [])
+        XCTAssertThrowsError(try ExtractionInventoryValidator.validate(source, limits: .standard,
+            cancellation: InspectionCancellationToken()), file: file, line: line) {
+            XCTAssertEqual($0 as? ExtractionInventoryValidationError, expected, file: file, line: line)
         }
     }
 
