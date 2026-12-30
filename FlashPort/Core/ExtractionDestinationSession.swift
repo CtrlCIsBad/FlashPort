@@ -352,6 +352,7 @@ final class ExtractionDestinationSession {
                 }
                 file = (fileName, Identity(device: info.st_dev, inode: info.st_ino))
                 unverifiedCreatedFile = nil
+                log("Created file identity: device=\(info.st_dev), inode=\(info.st_ino), size=\(info.st_size).")
                 let bytes = Data((0..<4096).map { UInt8(($0 * 37 + 11) & 0xff) })
                 var written = 0
                 while written < bytes.count {
@@ -363,6 +364,43 @@ final class ExtractionDestinationSession {
                     written += result
                 }
                 try Self.check(operations.synchronize(fd), operation: "fsync", path: directory.0 + "/" + fileName)
+
+                var synchronizedInfo = stat()
+                try Self.check(
+                    operations.statDescriptor(fd, &synchronizedInfo),
+                    operation: "fstat after fsync",
+                    path: directory.0 + "/" + fileName
+                )
+                log("Synchronized file identity: device=\(synchronizedInfo.st_dev), inode=\(synchronizedInfo.st_ino), size=\(synchronizedInfo.st_size).")
+
+                guard synchronizedInfo.st_dev == info.st_dev,
+                      (synchronizedInfo.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+                      synchronizedInfo.st_size == 4096 else {
+                    throw ExtractionDestinationError.cleanupIncomplete("Synchronized probe file metadata was unexpected.")
+                }
+
+                var synchronizedEntry = stat()
+                try Self.check(
+                    operations.statEntry(fileName, relativeTo: dirFD, &synchronizedEntry),
+                    operation: "fstatat after fsync",
+                    path: directory.0 + "/" + fileName
+                )
+                log("Synchronized path identity: device=\(synchronizedEntry.st_dev), inode=\(synchronizedEntry.st_ino), size=\(synchronizedEntry.st_size).")
+
+                guard synchronizedEntry.st_dev == synchronizedInfo.st_dev,
+                      synchronizedEntry.st_ino == synchronizedInfo.st_ino,
+                      (synchronizedEntry.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+                      synchronizedEntry.st_size == 4096 else {
+                    throw ExtractionDestinationError.cleanupIncomplete("Synchronized probe path did not match the open file.")
+                }
+
+                file = (
+                    fileName,
+                    Identity(
+                        device: synchronizedInfo.st_dev,
+                        inode: synchronizedInfo.st_ino
+                    )
+                )
                 // A second exclusive create must fail with EEXIST and never replace the owned file.
                 let duplicate = operations.createExclusiveFile(fileName, relativeTo: dirFD)
                 let duplicateError = errno
@@ -414,6 +452,7 @@ final class ExtractionDestinationSession {
                 defer { operations.close(fd) }
                 var openedFile = stat()
                 try Self.check(operations.statDescriptor(fd, &openedFile), operation: "fstat", path: directory.0 + "/" + file.0)
+                log("Reopened file identity: device=\(openedFile.st_dev), inode=\(openedFile.st_ino), size=\(openedFile.st_size).")
                 guard Identity(device: openedFile.st_dev, inode: openedFile.st_ino) == file.1,
                       openedFile.st_dev == openedDirectory.st_dev,
                       (openedFile.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else {
