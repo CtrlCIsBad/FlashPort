@@ -428,7 +428,7 @@ final class ExtractionDestinationSession {
                 while count < bytes.count {
                     let result = bytes.withUnsafeMutableBytes { raw -> Int in
                         guard let base = raw.baseAddress else { return -1 }
-                        return operations.read(fd, bytes: base.advanced(by: count), count: bytes.count - count)
+                        return operations.read(fd, bytes: base.advanced(by: count), count: 4096 - count)
                     }
                     guard result > 0 else { throw Self.system("read", directory.0 + "/" + file.0, result == 0 ? EIO : errno) }
                     count += result
