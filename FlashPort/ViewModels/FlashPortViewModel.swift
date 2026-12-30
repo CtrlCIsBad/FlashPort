@@ -35,6 +35,13 @@ private final class StorageTestStageReporter {
     }
 }
 
+@MainActor
+private final class DiagnosticProbeProgressReporter {
+    private let update: @MainActor (String) -> Void
+    init(update: @escaping @MainActor (String) -> Void) { self.update = update }
+    func report(_ value: String) { update(value) }
+}
+
 /// Coordinates FlashPort M0 USB verification and M1 read-only ISO inspection
 /// for the SwiftUI presentation layer.
 @MainActor
@@ -47,6 +54,10 @@ final class FlashPortViewModel: ObservableObject {
     @Published private(set) var statusError: String?
     @Published private(set) var deletedFilename: String?
     @Published var isShowingDeleteConfirmation = false
+    @Published var isShowingProbeConfirmation = false
+    @Published private(set) var isDiagnosticProbeRunning = false
+    @Published private(set) var diagnosticProbeProgress: String?
+    @Published private(set) var diagnosticProbeReport: ExtractionProbeReport?
 
     // MARK: - M1 ISO Selection & Inspection State
     @Published var isShowingISOFilePicker = false
@@ -81,6 +92,9 @@ final class FlashPortViewModel: ObservableObject {
     private var compatibilityPlanningGeneration: UInt64 = 0
     private var compatibilityPlanningTask: Task<Void, Never>?
     private var compatibilityPlanningToken: InspectionCancellationToken?
+    private var diagnosticProbeToken: InspectionCancellationToken?
+    private var diagnosticProbeTask: Task<Void, Never>?
+    private var diagnosticProbeGeneration: UInt64 = 0
 
     init(
         runner: StorageRoundTripRunner = StorageRoundTripRunner(
@@ -101,13 +115,14 @@ final class FlashPortViewModel: ObservableObject {
     // MARK: - M0 Actions
 
     var canRunTest: Bool {
-        selectedDestination != nil && !stage.isRunning
+        selectedDestination != nil && !stage.isRunning && !isDiagnosticProbeRunning
     }
 
     var canDeleteGeneratedFile: Bool {
         guard let report,
               report.writtenFileURL != nil,
               selectedDestination != nil,
+              !isDiagnosticProbeRunning,
               !stage.isRunning,
               deletedFilename != report.generatedFilename else {
             return false
@@ -116,11 +131,16 @@ final class FlashPortViewModel: ObservableObject {
     }
 
     func openFolderPicker() {
+        guard !isDiagnosticProbeRunning else { return }
         statusError = nil
         isShowingFolderPicker = true
     }
 
     func handlePickedFolder(_ url: URL) {
+        guard !isDiagnosticProbeRunning else { return }
+        diagnosticProbeGeneration &+= 1
+        diagnosticProbeReport = nil
+        diagnosticProbeProgress = nil
         isShowingFolderPicker = false
         statusError = nil
         deletedFilename = nil
@@ -146,6 +166,7 @@ final class FlashPortViewModel: ObservableObject {
     }
 
     func runUSBAccessTest() {
+        guard !isDiagnosticProbeRunning else { return }
         guard let destination = selectedDestination else {
             statusError = FlashPortError.noDestinationSelected.localizedDescription
             stage = .failed
@@ -179,6 +200,60 @@ final class FlashPortViewModel: ObservableObject {
         }
     }
 
+    func requestDiagnosticProbe() {
+        guard selectedDestination != nil, destinationMetadata != nil,
+              !isDiagnosticProbeRunning, !stage.isRunning else { return }
+        isShowingProbeConfirmation = true
+    }
+
+    func cancelDiagnosticProbe() {
+        diagnosticProbeToken?.cancel()
+        diagnosticProbeProgress = "Cancellation requested; waiting for coordinated cleanup to finish."
+    }
+
+    func confirmDiagnosticProbe() {
+        guard isShowingProbeConfirmation else { return }
+        isShowingProbeConfirmation = false
+        guard let destination = selectedDestination, let metadata = destinationMetadata,
+              !isDiagnosticProbeRunning, !stage.isRunning else { return }
+        isDiagnosticProbeRunning = true
+        diagnosticProbeReport = nil
+        diagnosticProbeProgress = "Starting diagnostic probe…"
+        let token = InspectionCancellationToken()
+        diagnosticProbeToken = token
+        diagnosticProbeGeneration &+= 1
+        let generation = diagnosticProbeGeneration
+        let progressReporter = DiagnosticProbeProgressReporter { [weak self] text in
+            guard let self, self.diagnosticProbeGeneration == generation,
+                  self.diagnosticProbeToken === token, self.isDiagnosticProbeRunning,
+                  !token.isCancelled else { return }
+            self.diagnosticProbeProgress = text
+        }
+        diagnosticProbeTask = Task { [weak self] in
+            let result = await Task.detached(priority: .userInitiated) { () -> ExtractionProbeReport in
+                do {
+                    let session = try ExtractionDestinationSession(destination: destination, cancellation: token)
+                    defer { session.invalidate() }
+                    return session.runDiagnosticProbe(metadata: metadata, cancellation: token) { text in
+                        Task { @MainActor in progressReporter.report(text) }
+                    }
+                } catch {
+                    let cancelled = (error as? ExtractionDestinationError) == .cancelled
+                    return ExtractionProbeReport(outcome: cancelled ? .cancelled : .failed, progress: String(describing: error),
+                                                 diagnostics: ["Probe could not start: \(String(describing: error))"],
+                                                 failureKind: cancelled ? nil : ExtractionDestinationSession.failureKind(error))
+                }
+            }.value
+            guard let self, self.diagnosticProbeGeneration == generation,
+                  self.diagnosticProbeToken === token else { return }
+            self.diagnosticProbeTask = nil
+            self.diagnosticProbeToken = nil
+            self.isDiagnosticProbeRunning = false
+            self.diagnosticProbeReport = result
+            self.diagnosticProbeProgress = result.progress
+        }
+    }
+
     func requestDeleteGeneratedTestFile() {
         guard canDeleteGeneratedFile else { return }
         isShowingDeleteConfirmation = true
@@ -186,6 +261,7 @@ final class FlashPortViewModel: ObservableObject {
 
     func confirmDeleteGeneratedTestFile() {
         isShowingDeleteConfirmation = false
+        guard !isDiagnosticProbeRunning else { return }
         guard let destination = selectedDestination,
               let fileURL = report?.writtenFileURL else {
             statusError = FlashPortError.noTestFileToDelete.localizedDescription

@@ -42,6 +42,15 @@ struct ContentView: View {
                     Text("This will permanently remove only \"\(filename)\" from the selected destination folder. No other files will be touched.")
                 }
             }
+            .confirmationDialog("Run Temporary Destination Probe?", isPresented: $viewModel.isShowingProbeConfirmation) {
+                Button("Run Probe", role: .destructive) { viewModel.confirmDiagnosticProbe() }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("FlashPort will temporarily create a unique probe folder and a 4 KiB file, verify exclusive creation and readback, then remove only entries it can prove it created. This writes briefly to the selected destination. It does not extract or format the drive and does not prove that the ISO will boot.")
+            }
+            .onChange(of: viewModel.selectedDestination) { _ in
+                diagnosticCopyMessage = nil
+            }
             .task {
                 let diagnosticLog = ISOInspectionDiagnosticLog.shared
                 while !Task.isCancelled {
@@ -540,7 +549,7 @@ struct ContentView: View {
                 Label("Select USB Drive Folder", systemImage: "folder.badge.plus")
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .disabled(viewModel.stage.isRunning)
+            .disabled(viewModel.stage.isRunning || viewModel.isDiagnosticProbeRunning)
             .sheet(isPresented: $viewModel.isShowingFolderPicker) {
                 FolderPicker(
                     onSelect: { url in
@@ -595,6 +604,25 @@ struct ContentView: View {
                 if let metadataError = viewModel.destinationMetadataError {
                     statusText("Volume metadata unavailable: \(metadataError)", color: .orange)
                     Button("Retry volume inspection") { viewModel.retryDestinationMetadataInspection() }
+                }
+                Button(viewModel.isDiagnosticProbeRunning ? "Cancel Feasibility Probe" : "Run Diagnostic Feasibility Probe") {
+                    if viewModel.isDiagnosticProbeRunning { viewModel.cancelDiagnosticProbe() }
+                    else { viewModel.requestDiagnosticProbe() }
+                }
+                .disabled(viewModel.stage.isRunning || viewModel.selectedDestination == nil ||
+                          (!viewModel.isDiagnosticProbeRunning && viewModel.destinationMetadata == nil))
+                if viewModel.isDiagnosticProbeRunning { ProgressView().controlSize(.small) }
+                if let progress = viewModel.diagnosticProbeProgress {
+                    Text(progress).font(.footnote).foregroundStyle(.secondary)
+                }
+                if let probe = viewModel.diagnosticProbeReport {
+                    statusText("Probe outcome: \(probe.outcome.rawValue)", color: probe.outcome == .passed ? .green : .orange)
+                    if let failure = probe.failureKind { Text("Failure category: \(failure.rawValue)").font(.caption).foregroundStyle(.secondary) }
+                    Button("Copy Probe Diagnostics") {
+                        UIPasteboard.general.string = probe.copyableDiagnostics
+                        diagnosticCopyMessage = "Probe diagnostics copied."
+                    }
+                    if let diagnosticCopyMessage { Text(diagnosticCopyMessage).font(.caption).foregroundStyle(.secondary) }
                 }
             } else {
                 HStack(spacing: 8) {
