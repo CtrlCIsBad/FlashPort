@@ -374,9 +374,12 @@ final class ExtractionDestinationSession {
                 log("Synchronized file identity: device=\(synchronizedInfo.st_dev), inode=\(synchronizedInfo.st_ino), size=\(synchronizedInfo.st_size).")
 
                 guard synchronizedInfo.st_dev == info.st_dev,
-                      (synchronizedInfo.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
-                      synchronizedInfo.st_size == 4096 else {
+                      (synchronizedInfo.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else {
                     throw ExtractionDestinationError.cleanupIncomplete("Synchronized probe file metadata was unexpected.")
+                }
+
+                guard synchronizedInfo.st_size == 4096 else {
+                    throw ExtractionDestinationError.cleanupIncomplete("Synchronized probe file did not have the expected 4 KiB length.")
                 }
 
                 var synchronizedEntry = stat()
