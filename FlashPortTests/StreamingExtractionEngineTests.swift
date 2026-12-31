@@ -57,6 +57,7 @@ final class StreamingExtractionEngineTests: XCTestCase {
         private let lock = NSLock()
         private let failAfterPartialWrite: Bool
         private let failEntryStat: Bool
+        private var extractionFaultsEnabled = false
         private var didPartialWrite = false
         private var didFailWrite = false
 
@@ -64,6 +65,18 @@ final class StreamingExtractionEngineTests: XCTestCase {
             self.failAfterPartialWrite = failAfterPartialWrite
             self.failEntryStat = failEntryStat
         }
+        func enableExtractionFaults() {
+            lock.lock()
+            extractionFaultsEnabled = true
+            lock.unlock()
+        }
+
+        private var faultsEnabled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return extractionFaultsEnabled
+        }
+
         func openRoot(_ path: String) -> Int32 { base.openRoot(path) }
         func close(_ descriptor: Int32) { base.close(descriptor) }
         func closeChecked(_ descriptor: Int32) -> Int32 { base.closeChecked(descriptor) }
@@ -72,7 +85,7 @@ final class StreamingExtractionEngineTests: XCTestCase {
         func openDirectory(_ name: String, relativeTo descriptor: Int32) -> Int32 { base.openDirectory(name, relativeTo: descriptor) }
         func openFileReadOnly(_ name: String, relativeTo descriptor: Int32) -> Int32 { base.openFileReadOnly(name, relativeTo: descriptor) }
         func statEntry(_ name: String, relativeTo descriptor: Int32, _ value: inout stat) -> Int32 {
-            if failEntryStat && name == "alpha.bin" {
+            if faultsEnabled && failEntryStat && name == "alpha.bin" {
                 #if canImport(Darwin)
                 errno = EIO
                 #endif
@@ -83,7 +96,7 @@ final class StreamingExtractionEngineTests: XCTestCase {
         func createDirectory(_ name: String, relativeTo descriptor: Int32) -> Int32 { base.createDirectory(name, relativeTo: descriptor) }
         func createExclusiveFile(_ name: String, relativeTo descriptor: Int32) -> Int32 { base.createExclusiveFile(name, relativeTo: descriptor) }
         func write(_ descriptor: Int32, bytes: UnsafeRawPointer, count: Int) -> Int {
-            guard failAfterPartialWrite else { return base.write(descriptor, bytes: bytes, count: count) }
+            guard faultsEnabled && failAfterPartialWrite else { return base.write(descriptor, bytes: bytes, count: count) }
             lock.lock()
             if !didPartialWrite {
                 didPartialWrite = true
@@ -233,6 +246,7 @@ final class StreamingExtractionEngineTests: XCTestCase {
                         expectedSourceSHA256: String? = nil,
                         clock: ExtractionMonotonicClock = Clock(), progressInterval: TimeInterval = 0) -> StreamingExtractionEngine {
         let report = preflight(source, destination: destination)
+        if source.isValidationCurrent(inventory.validationID) { XCTAssertTrue(report.isWriteReady, "Preflight issues: \(report.issues)") }
         let lifecycle = ExtractionOperationLifecycle()
         let lease = try? lifecycle.begin(operationID: report.operationID)
         let authorization = lease.flatMap { lifecycle.authorize($0, preflight: report) }
@@ -413,8 +427,10 @@ final class StreamingExtractionEngineTests: XCTestCase {
         let secondRoot = try temporaryDirectory(); defer { try? FileManager.default.removeItem(at: secondRoot) }
         let operations = Operations(failAfterPartialWrite: true)
         let writeDestination = try self.destination(at: secondRoot, operations: operations)
-        let writeResult = try engine(source: writeSource, inventory: writeInventory,
-            destination: writeDestination).run()
+        let writeEngine = engine(source: writeSource, inventory: writeInventory,
+            destination: writeDestination)
+        operations.enableExtractionFaults()
+        let writeResult = try writeEngine.run()
         XCTAssertEqual(writeResult.outcome, .failed)
         XCTAssertEqual(writeResult.failure?.code, .destinationWrite)
         XCTAssertFalse(writeResult.cleanup.isIncomplete)
@@ -426,8 +442,11 @@ final class StreamingExtractionEngineTests: XCTestCase {
         let (source, inventory, _) = try makeSource(files: [FileFixture(path: "alpha.bin", data: Data("data".utf8))])
         let root = try temporaryDirectory(); defer { try? FileManager.default.removeItem(at: root) }
         try Data("unrelated".utf8).write(to: root.appendingPathComponent("keep.txt"))
-        let destination = try destination(at: root, operations: Operations(failEntryStat: true))
-        let result = try engine(source: source, inventory: inventory, destination: destination).run()
+        let operations = Operations(failEntryStat: true)
+        let destination = try destination(at: root, operations: operations)
+        let extractionEngine = engine(source: source, inventory: inventory, destination: destination)
+        operations.enableExtractionFaults()
+        let result = try extractionEngine.run()
         XCTAssertEqual(result.outcome, .incompleteCleanup)
         XCTAssertTrue(result.cleanup.isIncomplete)
         XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("keep.txt")), Data("unrelated".utf8))

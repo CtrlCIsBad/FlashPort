@@ -351,6 +351,7 @@ final class ProductionExtractionServiceTests: XCTestCase {
         data[pvd] = 1
         data.replaceSubrange((pvd + 1)..<(pvd + 6), with: Data("CD001".utf8))
         data[pvd + 6] = 1
+        data.replaceSubrange((pvd + 40)..<(pvd + 48), with: Data("SERVICE ".utf8))
         put32(UInt32(sectors), &data, pvd + 80); put32BE(UInt32(sectors), &data, pvd + 84)
         put16(1, &data, pvd + 120); put16BE(1, &data, pvd + 122)
         put16(1, &data, pvd + 124); put16BE(1, &data, pvd + 126)
