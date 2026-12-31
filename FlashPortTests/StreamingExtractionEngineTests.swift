@@ -456,7 +456,7 @@ final class StreamingExtractionEngineTests: XCTestCase {
         XCTAssertEqual(evidence.destinationReadbackValidated, true)
         source.invalidate()
         let staleRoot = try temporaryDirectory(); defer { try? FileManager.default.removeItem(at: staleRoot) }
-        let staleDestination = try destination(at: staleRoot)
+        let staleDestination = try self.destination(at: staleRoot)
         let stale = engine(source: source, inventory: inventory, destination: staleDestination)
         let staleResult = try stale.run()
         XCTAssertEqual(staleResult.outcome, .failed)
