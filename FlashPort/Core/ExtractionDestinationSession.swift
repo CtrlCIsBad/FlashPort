@@ -197,6 +197,8 @@ struct SystemExtractionDestinationFileOperations: ExtractionDestinationFileOpera
 final class ExtractionDestinationSession {
     private struct Identity: Equatable { let device: dev_t; let inode: ino_t }
     private let lock = NSLock()
+    private let operationCondition = NSCondition()
+    private var operationInProgress = false
     private let destination: SelectedDestination
     private let security: SecurityScopedAccessing
     private let coordinator: ExtractionDestinationCoordinating
@@ -222,8 +224,8 @@ final class ExtractionDestinationSession {
         guard securityAccess.startAccessing(destination.url) else { throw ExtractionDestinationError.accessDenied }
         do {
             guard !cancellation.isCancelled else { throw ExtractionDestinationError.cancelled }
-            cancellation.setCancelHandler { [coordinator] in coordinator.cancel() }
-            defer { cancellation.setCancelHandler(nil) }
+            let cancellationRegistration = cancellation.addCancelHandler { [coordinator] in coordinator.cancel() }
+            defer { cancellation.removeCancelHandler(cancellationRegistration) }
             let found: Identity? = try Self.coordinate(destination.url, coordinator: coordinator, cancellation: cancellation) { url in
                 let fd = try Self.openRoot(url, operations: operations, relativePath: "")
                 defer { operations.close(fd) }
@@ -244,6 +246,16 @@ final class ExtractionDestinationSession {
     deinit { invalidate() }
 
     func invalidate() {
+        operationCondition.lock()
+        while operationInProgress { operationCondition.wait() }
+        operationInProgress = true
+        operationCondition.unlock()
+        defer {
+            operationCondition.lock()
+            operationInProgress = false
+            operationCondition.broadcast()
+            operationCondition.unlock()
+        }
         lock.lock()
         let stop = active && !didStopScope
         active = false
@@ -372,6 +384,7 @@ final class ExtractionDestinationSession {
                     if !chunk.data.isEmpty { hasher.update(data: chunk.data) }
                     written = nextWritten
                     try journal.updateBytesWritten(recordID, bytesWritten: written)
+                    onBytesWritten?(written)
                     reachedEOF = chunk.isEOF
                 }
                 guard written == expectedByteCount else {
@@ -781,6 +794,79 @@ final class ExtractionDestinationSession {
         }
     }
 
+    /// Returns the device identity observed from this session's coordinated root.
+    /// A later mismatch is reported by `withRoot` before any descriptor-relative work.
+    func freshRootDeviceIdentifier(cancellation: InspectionCancellationToken) throws -> String {
+        try withRoot(mode: .read, cancellation: cancellation) { root in
+            var info = stat()
+            try Self.check(operations.statDescriptor(root, &info), operation: "fstat", path: nil)
+            return String(info.st_dev)
+        }
+    }
+
+    /// Independently reads an operation-owned file through no-follow descriptors and
+    /// compares its byte count and SHA-256 with the streaming writer's source digest.
+    func verifyWrittenFile(at path: ExtractionRelativePath, expectedByteCount: UInt64,
+                           expectedSHA256: String, journal: ExtractionOwnershipJournal,
+                           cancellation: InspectionCancellationToken) throws -> Bool {
+        guard journal.destinationSessionID == sessionID,
+              let record = journal.record(at: path), record.kind == .regularFile,
+              let expectedIdentity = Self.identity(from: record.state) else { return false }
+        return try withRoot(mode: .read, cancellation: cancellation) { root in
+            var rootInfo = stat()
+            try Self.check(operations.statDescriptor(root, &rootInfo), operation: "fstat", path: nil)
+            let parent = try openExistingParent(path.components, root: root,
+                rootDevice: rootInfo.st_dev, journal: journal)
+            defer { if parent.ownsDescriptor { operations.close(parent.descriptor) } }
+            let leaf = path.components[path.components.count - 1]
+            var named = stat()
+            try Self.check(operations.statEntry(leaf, relativeTo: parent.descriptor, &named), operation: "fstatat", path: path.value)
+            guard named.st_dev == rootInfo.st_dev,
+                  ExtractionOwnedIdentity(device: UInt64(named.st_dev), inode: UInt64(named.st_ino)) == expectedIdentity,
+                  (named.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG), named.st_size >= 0,
+                  UInt64(named.st_size) == expectedByteCount else { return false }
+            let descriptor = operations.openFileReadOnly(leaf, relativeTo: parent.descriptor)
+            let openError = descriptor < 0 ? errno : 0
+            guard descriptor >= 0 else { throw Self.system("openat verification", path.value, openError) }
+            defer { operations.close(descriptor) }
+            var opened = stat()
+            try Self.check(operations.statDescriptor(descriptor, &opened), operation: "fstat verification", path: path.value)
+            guard opened.st_dev == named.st_dev, opened.st_ino == named.st_ino,
+                  (opened.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else { return false }
+            var hasher = SHA256()
+            var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+            var readBytes: UInt64 = 0
+            while readBytes < expectedByteCount {
+                if cancellation.isCancelled { throw ExtractionDestinationError.cancelled }
+                let request = Int(min(UInt64(buffer.count), expectedByteCount - readBytes))
+                let count = buffer.withUnsafeMutableBytes { raw -> Int in
+                    guard let base = raw.baseAddress else { return -1 }
+                    return operations.read(descriptor, bytes: base, count: request)
+                }
+                let readError = count < 0 ? errno : 0
+                if count < 0 && readError == EINTR { continue }
+                guard count > 0, count <= request else {
+                    throw Self.system("readback verification", path.value, count == 0 ? EIO : readError)
+                }
+                hasher.update(data: Data(buffer[0..<count]))
+                readBytes += UInt64(count)
+            }
+            var finalOpened = stat()
+            try Self.check(operations.statDescriptor(descriptor, &finalOpened), operation: "fstat after verification", path: path.value)
+            var finalNamed = stat()
+            try Self.check(operations.statEntry(leaf, relativeTo: parent.descriptor, &finalNamed), operation: "fstatat after verification", path: path.value)
+            guard finalOpened.st_dev == opened.st_dev, finalOpened.st_ino == opened.st_ino,
+                  finalNamed.st_dev == opened.st_dev, finalNamed.st_ino == opened.st_ino,
+                  finalOpened.st_size >= 0, UInt64(finalOpened.st_size) == expectedByteCount,
+                  finalOpened.st_mtimespec.tv_sec == opened.st_mtimespec.tv_sec,
+                  finalOpened.st_mtimespec.tv_nsec == opened.st_mtimespec.tv_nsec,
+                  finalOpened.st_ctimespec.tv_sec == opened.st_ctimespec.tv_sec,
+                  finalOpened.st_ctimespec.tv_nsec == opened.st_ctimespec.tv_nsec else { return false }
+            let actualSHA256 = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+            return actualSHA256 == expectedSHA256
+        }
+    }
+
     func runDiagnosticProbe(metadata: DestinationVolumeMetadata, cancellation: InspectionCancellationToken,
                             progress: (@Sendable (String) -> Void)? = nil) -> ExtractionProbeReport {
         var logs: [String] = []
@@ -1068,6 +1154,16 @@ final class ExtractionDestinationSession {
     private func withRoot<T>(mode: ExtractionDestinationCoordinationMode, cancellation: InspectionCancellationToken,
                              cleanup: Bool = false,
                              _ body: (Int32) throws -> T) throws -> T {
+        operationCondition.lock()
+        while operationInProgress { operationCondition.wait() }
+        operationInProgress = true
+        operationCondition.unlock()
+        defer {
+            operationCondition.lock()
+            operationInProgress = false
+            operationCondition.broadcast()
+            operationCondition.unlock()
+        }
         lock.lock()
         var stopScope = false
         defer {
@@ -1080,8 +1176,9 @@ final class ExtractionDestinationSession {
         var value: T?
         var captured: Error?
         let activeCoordinator = cleanup ? coordinator.freshCoordinatorForCleanup() : coordinator
-        cancellation.setCancelHandler { [activeCoordinator] in activeCoordinator.cancel() }
-        defer { cancellation.setCancelHandler(nil) }
+        let cancellationRegistration = cancellation.addCancelHandler { [activeCoordinator] in activeCoordinator.cancel() }
+        defer { cancellation.removeCancelHandler(cancellationRegistration) }
+        lock.unlock()
         let coordinationError = activeCoordinator.coordinate(destination.url, mode: mode) { coordinatedURL in
             do {
                 if cancellation.isCancelled { throw ExtractionDestinationError.cancelled }
@@ -1108,6 +1205,7 @@ final class ExtractionDestinationSession {
                 } else { value = result }
             } catch { captured = error }
         }
+        lock.lock()
         if cancellation.isCancelled { throw ExtractionDestinationError.cancelled }
         if let coordinationError {
             active = false

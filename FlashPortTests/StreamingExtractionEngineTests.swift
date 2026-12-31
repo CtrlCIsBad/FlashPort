@@ -23,6 +23,11 @@ final class StreamingExtractionEngineTests: XCTestCase {
             self.failingOffsets = failingOffsets
         }
         var expectedByteCount: UInt64? { reportedByteCount ?? UInt64(data.count) }
+        var currentSourceIdentity: ExtractionSourceIdentity? {
+            ExtractionSourceIdentity(opaqueIdentifier: "engine-test-source", byteCount: UInt64(data.count),
+                deviceIdentifier: "engine-test-device", fileIdentifier: "engine-test-inode",
+                modificationIdentifier: "engine-test-metadata", resolvedPath: "/engine-test/source.iso")
+        }
         func changeReportedByteCount(_ value: UInt64) { reportedByteCount = value }
         func readNextChunk(maxLength: Int) throws -> Data { Data() }
         func readSlice(at offset: UInt64, length: Int) throws -> Data? {
@@ -211,19 +216,30 @@ final class StreamingExtractionEngineTests: XCTestCase {
             coordinator: Coordinator(), operations: operations)
     }
 
-    private func preflight(_ inventory: ExtractionReadyInventory, destination: ExtractionDestinationSession,
-                           writeReady: Bool = true, destinationID: UUID? = nil) -> ExtractionPreflightReport {
-        ExtractionPreflightReport(isWriteReady: writeReady, inventory: writeReady ? inventory : nil,
-            requiredAllocatedBytes: writeReady ? inventory.totalLogicalFileBytes : nil,
-            availableCapacityBytes: UInt64.max, issues: [], destinationSessionID: destinationID ?? destination.sessionID)
+    private func preflight(_ source: ExtractionSourceSession, destination: ExtractionDestinationSession,
+                           operationID: UUID = UUID()) -> ExtractionPreflightReport {
+        let metadata = DestinationVolumeMetadata(filesystemType: "APFS", availableCapacity: UInt64.max,
+            reportedMaximumFileSize: UInt64.max, isReadOnly: false, isInternal: false,
+            isRemovable: true, isLocal: true, isVolumeRoot: true,
+            providerStatus: .notConfirmedUbiquitous)
+        let probe = destination.runDiagnosticProbe(metadata: metadata, cancellation: InspectionCancellationToken())
+        return ExtractionPreflight.evaluate(source: source,
+            sourceURL: URL(fileURLWithPath: "/engine-test/source.iso"), destination: destination,
+            metadata: metadata, probeReport: probe, operationID: operationID)
     }
 
     private func engine(source: ExtractionSourceSession, inventory: ExtractionReadyInventory,
                         destination: ExtractionDestinationSession, policy: ExtractionVerificationPolicy = .standard,
+                        expectedSourceSHA256: String? = nil,
                         clock: ExtractionMonotonicClock = Clock(), progressInterval: TimeInterval = 0) -> StreamingExtractionEngine {
-        StreamingExtractionEngine(source: source, inventory: inventory,
-            preflight: preflight(inventory, destination: destination), destination: destination,
-            verificationPolicy: policy, clock: clock, minimumProgressInterval: progressInterval)
+        let report = preflight(source, destination: destination)
+        let lifecycle = ExtractionOperationLifecycle()
+        let lease = try? lifecycle.begin(operationID: report.operationID)
+        let authorization = lease.flatMap { lifecycle.authorize($0, preflight: report) }
+        return StreamingExtractionEngine(source: source, inventory: inventory,
+            preflight: report, destination: destination, authorization: authorization,
+            verificationPolicy: policy, expectedSourceSHA256: expectedSourceSHA256,
+            clock: clock, minimumProgressInterval: progressInterval)
     }
 
     private func put16(_ value: UInt16, _ data: inout Data, _ offset: Int) {
@@ -418,29 +434,35 @@ final class StreamingExtractionEngineTests: XCTestCase {
         source.invalidate(); destination.invalidate()
     }
 
-    func testMismatchedStaleAndUnsupportedVerificationAuthorizationFailBeforeMutation() throws {
+    func testFabricatedAndStaleAuthorizationFailWhileReadbackPolicySucceeds() throws {
         let (source, inventory, _) = try makeSource(files: [FileFixture(path: "alpha.bin", data: Data("x".utf8))])
         let root = try temporaryDirectory(); defer { try? FileManager.default.removeItem(at: root) }
         let destination = try destination(at: root)
+        let fakeOperationID = UUID()
+        let fabricated = ExtractionPreflightReport(isWriteReady: true, inventory: inventory,
+            requiredAllocatedBytes: inventory.totalLogicalFileBytes, availableCapacityBytes: UInt64.max,
+            issues: [], destinationSessionID: destination.sessionID, operationID: fakeOperationID,
+            sourceSessionID: source.sessionID, sourceValidationID: inventory.validationID)
         let mismatch = StreamingExtractionEngine(source: source, inventory: inventory,
-            preflight: preflight(inventory, destination: destination, destinationID: UUID()),
-            destination: destination)
+            preflight: fabricated, destination: destination)
         XCTAssertEqual(try mismatch.run().outcome, .failed)
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty)
 
         let readbackPolicy = ExtractionVerificationPolicy(destinationReadback: true)
-        let unsupported = engine(source: source, inventory: inventory, destination: destination, policy: readbackPolicy)
-        let unsupportedResult = try unsupported.run()
-        XCTAssertEqual(unsupportedResult.outcome, .failed)
-        XCTAssertEqual(unsupportedResult.failure?.code, .verificationMismatch)
-        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty)
+        let readback = engine(source: source, inventory: inventory, destination: destination, policy: readbackPolicy)
+        let readbackResult = try readback.run()
+        XCTAssertEqual(readbackResult.outcome, .succeeded)
+        guard case .passed(let evidence) = readbackResult.verification else { return XCTFail("Expected verification evidence") }
+        XCTAssertEqual(evidence.destinationReadbackValidated, true)
         source.invalidate()
-        let stale = engine(source: source, inventory: inventory, destination: destination)
+        let staleRoot = try temporaryDirectory(); defer { try? FileManager.default.removeItem(at: staleRoot) }
+        let staleDestination = try destination(at: staleRoot)
+        let stale = engine(source: source, inventory: inventory, destination: staleDestination)
         let staleResult = try stale.run()
         XCTAssertEqual(staleResult.outcome, .failed)
         XCTAssertEqual(staleResult.failure?.code, .invalidSource)
-        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty)
-        destination.invalidate()
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: staleRoot.path).isEmpty)
+        destination.invalidate(); staleDestination.invalidate()
     }
 
     func testSourceLengthChangeAfterFinalReadInvalidatesAndRollsBack() throws {

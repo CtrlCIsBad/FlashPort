@@ -116,8 +116,8 @@ struct DestinationVolumeInspectionService: DestinationVolumeInspecting, Sendable
         defer { securityAccess.stopAccessing(destination.url) }
 
         let coordinator = coordinatorFactory()
-        cancellation.setCancelHandler { coordinator.cancel() }
-        defer { cancellation.setCancelHandler(nil) }
+        let cancellationRegistration = cancellation.addCancelHandler { coordinator.cancel() }
+        defer { cancellation.removeCancelHandler(cancellationRegistration) }
 
         var metadata: DestinationVolumeMetadata?
         var accessorError: Error?

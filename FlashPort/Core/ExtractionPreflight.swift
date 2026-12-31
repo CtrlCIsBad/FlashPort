@@ -22,16 +22,42 @@ struct ExtractionPreflightReport: Equatable, Sendable {
     /// Present only for an affirmative report and binds its diagnostic probe evidence to the
     /// destination session that was actually checked.
     let destinationSessionID: UUID?
+    let operationID: UUID?
+    let sourceSessionID: UUID?
+    let sourceValidationID: UUID?
+    private let issuanceSeal: UUID?
 
     init(isWriteReady: Bool, inventory: ExtractionReadyInventory?, requiredAllocatedBytes: UInt64?,
-         availableCapacityBytes: UInt64?, issues: [ExtractionPreflightIssue], destinationSessionID: UUID? = nil) {
+         availableCapacityBytes: UInt64?, issues: [ExtractionPreflightIssue], destinationSessionID: UUID? = nil,
+         operationID: UUID? = nil, sourceSessionID: UUID? = nil, sourceValidationID: UUID? = nil) {
         self.isWriteReady = isWriteReady
         self.inventory = inventory
         self.requiredAllocatedBytes = requiredAllocatedBytes
         self.availableCapacityBytes = availableCapacityBytes
         self.issues = issues
         self.destinationSessionID = destinationSessionID
+        self.operationID = operationID
+        self.sourceSessionID = sourceSessionID
+        self.sourceValidationID = sourceValidationID
+        self.issuanceSeal = nil
     }
+
+    fileprivate init(isWriteReady: Bool, inventory: ExtractionReadyInventory?, requiredAllocatedBytes: UInt64?,
+                     availableCapacityBytes: UInt64?, issues: [ExtractionPreflightIssue], destinationSessionID: UUID?,
+                     operationID: UUID, sourceSessionID: UUID, sourceValidationID: UUID, issuanceSeal: UUID) {
+        self.isWriteReady = isWriteReady
+        self.inventory = inventory
+        self.requiredAllocatedBytes = requiredAllocatedBytes
+        self.availableCapacityBytes = availableCapacityBytes
+        self.issues = issues
+        self.destinationSessionID = destinationSessionID
+        self.operationID = operationID
+        self.sourceSessionID = sourceSessionID
+        self.sourceValidationID = sourceValidationID
+        self.issuanceSeal = issuanceSeal
+    }
+
+    var isAuthenticallyIssued: Bool { issuanceSeal != nil }
 }
 
 /// Read-only check against a complete trusted source inventory and a descriptor-based destination session.
@@ -44,6 +70,7 @@ enum ExtractionPreflight {
 
     static func evaluate(source: ExtractionSourceSession, sourceURL: URL, destination: ExtractionDestinationSession,
                          metadata: DestinationVolumeMetadata, probeReport: ExtractionProbeReport? = nil,
+                         operationID: UUID? = nil,
                          cancellation: InspectionCancellationToken = InspectionCancellationToken())
         -> ExtractionPreflightReport {
         var issues: [ExtractionPreflightIssue] = []
@@ -55,14 +82,24 @@ enum ExtractionPreflight {
             return ExtractionPreflightReport(isWriteReady: false, inventory: nil, requiredAllocatedBytes: nil,
                                              availableCapacityBytes: metadata.availableCapacity, issues: issues)
         }
-        // A URL supplied to preflight is only a hint. It is not bound to the active source
-        // session and cannot establish file identity (aliases, hard links and provider URLs).
-        // Keep an obvious lexical overlap finding as an additional diagnostic, then fail closed
-        // until Batch 6/7 binds coordinated source identity to this destination session.
-        block(.sourceIdentityUnverified, "The active source session does not provide destination-comparable file identity. Source/destination overlap remains unverified; Batch 6/7 session identity integration is required.")
-        if sourceURL.isFileURL && overlaps(sourceURL, destination.destinationURL) {
-            block(.sourceDestinationOverlap, "The selected destination overlaps the ISO source path.")
+        let sourceIdentity = source.sourceIdentity
+        let destinationDevice: String?
+        do { destinationDevice = try destination.freshRootDeviceIdentifier(cancellation: cancellation) }
+        catch { destinationDevice = nil }
+        if let sourceIdentity, sourceIdentity.isFreshOpenedObjectEvidence,
+           sourceURL.isFileURL,
+           sourceURL.resolvingSymlinksInPath().standardizedFileURL.path == sourceIdentity.resolvedPath,
+           let sourceDevice = sourceIdentity.deviceIdentifier, let destinationDevice {
+            if sourceDevice == destinationDevice || overlaps(sourceURL, destination.destinationURL) {
+                block(.sourceDestinationOverlap, "The opened ISO resides on or overlaps the selected destination volume.")
+            }
+        } else {
+            block(.sourceIdentityUnverified, "Fresh identity from the opened source and active destination root could not be compared.")
+            if sourceURL.isFileURL && overlaps(sourceURL, destination.destinationURL) {
+                block(.sourceDestinationOverlap, "The selected destination overlaps the ISO source path.")
+            }
         }
+        if operationID == nil { block(.writeCapabilityUnverified, "Preflight is not bound to an active extraction operation.") }
         if metadata.isVolumeRoot == false { block(.destinationNotRoot, "Select the destination volume root; extraction into a subfolder is not supported.") }
         else if metadata.isVolumeRoot == nil { block(.unknownCriticalMetadata, "The selected location is not confirmed to be the volume root.") }
         if metadata.isReadOnly == true { block(.readOnly, "The destination volume is reported read-only.") }
@@ -73,8 +110,13 @@ enum ExtractionPreflight {
         if metadata.providerStatus == .confirmedUbiquitous || metadata.providerStatus == .unavailable {
             block(.providerUncertain, "Provider-backed storage identity is uncertain; backing-storage metadata is not accepted as destination-volume evidence.")
         }
-        if metadata.isInternal != false || metadata.isLocal != true {
-            block(.providerUncertain, "The destination is not confirmed local and non-internal.")
+        // Some removable USB filesystems do not report volumeIsInternal. Treat that
+        // uncertainty as acceptable only when independent metadata says the volume is
+        // local and removable; unknown must never itself be interpreted as external.
+        let externalityEstablished = metadata.isInternal == false
+            || (metadata.isInternal == nil && metadata.isRemovable == true)
+        if !externalityEstablished || metadata.isLocal != true {
+            block(.providerUncertain, "The destination is not confirmed local and external/removable.")
         }
         guard [.fat32, .fat, .exFAT, .ntfs, .apfs, .hfsPlus].contains(metadata.filesystemKind) else {
             block(.unsupportedFilesystem, "The destination filesystem is not in the supported removable-media preflight profile.")
@@ -205,9 +247,15 @@ enum ExtractionPreflight {
             valid = false
         }
         let ready = valid && issues.isEmpty
-        return ExtractionPreflightReport(isWriteReady: ready, inventory: ready ? inventory : nil,
-            requiredAllocatedBytes: ready ? total : nil, availableCapacityBytes: available, issues: issues,
-            destinationSessionID: ready ? destination.sessionID : nil)
+        if ready, let operationID {
+            return ExtractionPreflightReport(isWriteReady: true, inventory: inventory,
+                requiredAllocatedBytes: total, availableCapacityBytes: available, issues: issues,
+                destinationSessionID: destination.sessionID, operationID: operationID,
+                sourceSessionID: source.sessionID, sourceValidationID: inventory.validationID,
+                issuanceSeal: UUID())
+        }
+        return ExtractionPreflightReport(isWriteReady: false, inventory: nil,
+            requiredAllocatedBytes: nil, availableCapacityBytes: available, issues: issues)
     }
 
     private static func overlaps(_ source: URL, _ destination: URL) -> Bool {

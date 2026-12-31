@@ -332,6 +332,23 @@ final class ExtractionModelsTests: XCTestCase {
         XCTAssertEqual(progress.fractionCompleted ?? -1, 0.2, accuracy: 0.000_001)
     }
 
+    func testOperationLifecycleRejectsOverlapAndCancellationKeepsLeaseUntilFinish() throws {
+        let lifecycle = ExtractionOperationLifecycle()
+        let token = InspectionCancellationToken()
+        let lease = try lifecycle.begin(cancellation: token)
+        XCTAssertThrowsError(try lifecycle.begin()) { error in
+            XCTAssertEqual(error as? ExtractionOperationLifecycle.AdmissionError, .operationAlreadyActive)
+        }
+        lifecycle.cancel(lease)
+        XCTAssertTrue(token.isCancelled)
+        XCTAssertTrue(lifecycle.isActive)
+        XCTAssertThrowsError(try lifecycle.begin())
+        lifecycle.finish(lease)
+        XCTAssertFalse(lifecycle.isActive)
+        let nextLease = try lifecycle.begin()
+        lifecycle.finish(nextLease)
+    }
+
     func testSuccessRejectsFailedOptionalVerification() {
         for evidence in [
             ExtractionVerificationEvidence(destinationReadbackValidated: false),

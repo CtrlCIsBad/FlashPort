@@ -26,22 +26,30 @@ final class StreamingExtractionEngine {
     private let inventory: ExtractionReadyInventory
     private let preflight: ExtractionPreflightReport
     private let destination: ExtractionDestinationSession
+    private let authorization: ExtractionOperationLifecycle.Authorization?
+    private let expectedSourceSHA256: String?
     private let limits: ExtractionResourceLimits
     private let verificationPolicy: ExtractionVerificationPolicy
     private let clock: ExtractionMonotonicClock
     private let minimumProgressInterval: TimeInterval
     private let writer: ExtractionFileWriter
+    private var producedSuccessfulResult = false
+    private var postSuccessRollbackStarted = false
 
     init(source: ExtractionSourceSession, inventory: ExtractionReadyInventory,
          preflight: ExtractionPreflightReport, destination: ExtractionDestinationSession,
+         authorization: ExtractionOperationLifecycle.Authorization? = nil,
          limits: ExtractionResourceLimits = .standard,
          verificationPolicy: ExtractionVerificationPolicy = .standard,
+         expectedSourceSHA256: String? = nil,
          clock: ExtractionMonotonicClock = SystemExtractionMonotonicClock(),
          minimumProgressInterval: TimeInterval = 0.1) {
         self.source = source
         self.inventory = inventory
         self.preflight = preflight
         self.destination = destination
+        self.authorization = authorization
+        self.expectedSourceSHA256 = expectedSourceSHA256
         self.limits = limits
         self.verificationPolicy = verificationPolicy
         self.clock = clock
@@ -52,9 +60,14 @@ final class StreamingExtractionEngine {
 
     func run(cancellation: InspectionCancellationToken = InspectionCancellationToken(),
              progress: ((ExtractionProgressSnapshot) -> Void)? = nil,
+             progressDelivery suppliedProgressDelivery: ExtractionProgressDelivery? = nil,
+             deferTerminalProgress: Bool = false,
              fileCompleted: ((ExtractionWrittenFile) -> Void)? = nil) throws -> ExtractionResult {
         try beginOperation()
+        let ownsProgressDelivery = suppliedProgressDelivery == nil
+        let progressDelivery = suppliedProgressDelivery ?? ExtractionProgressDelivery { snapshot in progress?(snapshot) }
         defer {
+            if ownsProgressDelivery { progressDelivery.finishAndWait() }
             stateLock.lock()
             state = .finished
             stateLock.unlock()
@@ -79,7 +92,7 @@ final class StreamingExtractionEngine {
                 processedFiles: processedFiles, totalFiles: progressTotalFiles,
                 currentRelativePath: currentPath, elapsedSeconds: elapsed,
                 measuredBytesPerSecond: rate) {
-                progress?(snapshot)
+                if !(deferTerminalProgress && stage.isTerminal) { progressDelivery.submit(snapshot) }
             }
             if now.isFinite { lastEmittedAt = max(lastEmittedAt, now) }
         }
@@ -108,7 +121,8 @@ final class StreamingExtractionEngine {
               preflight.destinationSessionID == destination.sessionID,
               let preflightInventory = preflight.inventory, preflightInventory == inventory,
               preflight.requiredAllocatedBytes != nil,
-              source.authorizes(inventory) else {
+              source.authorizes(inventory),
+              authorization?.matches(preflight, inventory: inventory, destination: destination) == true else {
             let failure = ExtractionFailure(code: .invalidSource,
                 message: "The source inventory or destination preflight is stale, mismatched, incomplete, or unauthorized.")
             let result = try ExtractionResult(outcome: .failed, bytesWritten: 0, filesCompleted: 0,
@@ -118,9 +132,9 @@ final class StreamingExtractionEngine {
         }
 
         guard verificationPolicy.validatesByteCounts, verificationPolicy.computesIncrementalSHA256,
-              !verificationPolicy.readsBackDestination, !verificationPolicy.verifiesFullSourceSHA256 else {
+              !verificationPolicy.verifiesFullSourceSHA256 || Self.isSHA256HexDigest(expectedSourceSHA256 ?? "") else {
             let failure = ExtractionFailure(code: .verificationMismatch,
-                message: "The requested verification policy includes evidence this streaming engine cannot provide.")
+                message: "The requested verification policy is missing mandatory checks or a valid full-source digest.")
             let result = try ExtractionResult(outcome: .failed, bytesWritten: 0, filesCompleted: 0,
                 verification: .notStarted, cleanup: .notAttempted, failure: failure)
             emit(.failed, terminal: true)
@@ -180,6 +194,9 @@ final class StreamingExtractionEngine {
                                 return
                             }
                             processedBytes = absolute
+                            // submit() only queues/coalesces; client callbacks run on the
+                            // delivery queue, never synchronously in the destination syscall.
+                            emit(.extracting)
                         },
                         onCleanup: { isCancelling in
                             notifyCleanup(isCancelling || cancellation.isCancelled)
@@ -194,6 +211,12 @@ final class StreamingExtractionEngine {
                     guard processedBytes == fileEnd else {
                         throw EngineFailure(code: .verificationMismatch,
                             message: "Progress byte count did not match the completed file size.", path: item.entry.path)
+                    }
+                    if verificationPolicy.readsBackDestination {
+                        guard try writer.verifyDestinationReadback(of: written, cancellation: cancellation) else {
+                            throw EngineFailure(code: .verificationMismatch,
+                                message: "Destination readback did not match the streamed file digest.", path: item.entry.path)
+                        }
                     }
                     fileCompleted?(written)
                     let (nextFiles, fileCountOverflow) = processedFiles.addingReportingOverflow(1)
@@ -226,6 +249,24 @@ final class StreamingExtractionEngine {
                 throw EngineFailure(code: .sourceChanged,
                     message: "Source length or inventory authorization changed after the final file read.", path: currentPath)
             }
+            var fullSourceSHA256Validated: Bool?
+            if verificationPolicy.verifiesFullSourceSHA256 {
+                let observedHash: String
+                do { observedHash = try source.fullSourceSHA256(cancellation: cancellation) }
+                catch {
+                    if cancellation.isCancelled || (error as? ExtractionCursorError) == .cancelled {
+                        return try cancelledResult(bytes: processedBytes, files: processedFiles,
+                            cleanup: cleanOwnedEntries(true), emit: emit)
+                    }
+                    throw EngineFailure(code: .sourceRead,
+                        message: "Final full-source SHA-256 read failed: \(String(describing: error))", path: currentPath)
+                }
+                guard observedHash == expectedSourceSHA256 else {
+                    throw EngineFailure(code: .verificationMismatch,
+                        message: "Final full-source SHA-256 did not match fresh source inspection.", path: currentPath)
+                }
+                fullSourceSHA256Validated = true
+            }
             emit(.finalizing)
             if cancellation.isCancelled {
                 return try cancelledResult(bytes: processedBytes, files: processedFiles,
@@ -238,7 +279,12 @@ final class StreamingExtractionEngine {
             }
             let success = try ExtractionResult(outcome: .succeeded,
                 bytesWritten: processedBytes, filesCompleted: processedFiles,
-                verification: .passed(ExtractionVerificationEvidence()), cleanup: .notRequired)
+                verification: .passed(ExtractionVerificationEvidence(
+                    destinationReadbackValidated: verificationPolicy.readsBackDestination ? true : nil,
+                    fullSourceSHA256Validated: fullSourceSHA256Validated)), cleanup: .notRequired)
+            stateLock.lock()
+            producedSuccessfulResult = true
+            stateLock.unlock()
             emit(.completed, terminal: true)
             return success
         } catch let writerError as ExtractionFileWriterError {
@@ -318,6 +364,21 @@ final class StreamingExtractionEngine {
         case .running: throw StreamingExtractionEngineError.operationInProgress
         case .finished: throw StreamingExtractionEngineError.operationAlreadyUsed
         }
+    }
+
+    /// The service may learn that source coordination failed after `run()` already returned
+    /// success. In that case only this engine-owned journal is authorized for rollback.
+    /// Cleanup is attempted once and is deliberately independent of the operation token.
+    func rollbackAfterSuccessfulRun() -> ExtractionCleanupOutcome {
+        stateLock.lock()
+        guard state == .finished, producedSuccessfulResult, !postSuccessRollbackStarted else {
+            stateLock.unlock()
+            return .incomplete(removedPartialFileCount: 0, remainingPartialFileCount: nil,
+                message: "Post-extraction rollback was unavailable or had already been attempted.")
+        }
+        postSuccessRollbackStarted = true
+        stateLock.unlock()
+        return writer.cleanup()
     }
 
     private func validateInventoryTotalsAndOrder() throws -> UInt64 {

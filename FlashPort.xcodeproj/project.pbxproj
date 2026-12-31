@@ -77,6 +77,9 @@
 		C00000000000000000000047 /* ExtractionFileWriterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000047 /* ExtractionFileWriterTests.swift */; };
 		C00000000000000000000048 /* StreamingExtractionEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000048 /* StreamingExtractionEngine.swift */; };
 		C00000000000000000000049 /* StreamingExtractionEngineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000049 /* StreamingExtractionEngineTests.swift */; };
+		C00000000000000000000051 /* ExtractionOperationLifecycle.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000051 /* ExtractionOperationLifecycle.swift */; };
+		C00000000000000000000052 /* ProductionExtractionService.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000052 /* ProductionExtractionService.swift */; };
+		C00000000000000000000053 /* ProductionExtractionServiceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000053 /* ProductionExtractionServiceTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -163,6 +166,9 @@
 		B00000000000000000000047 /* ExtractionFileWriterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExtractionFileWriterTests.swift; sourceTree = "<group>"; };
 		B00000000000000000000048 /* StreamingExtractionEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamingExtractionEngine.swift; sourceTree = "<group>"; };
 		B00000000000000000000049 /* StreamingExtractionEngineTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamingExtractionEngineTests.swift; sourceTree = "<group>"; };
+		B00000000000000000000051 /* ExtractionOperationLifecycle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExtractionOperationLifecycle.swift; sourceTree = "<group>"; };
+		B00000000000000000000052 /* ProductionExtractionService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProductionExtractionService.swift; sourceTree = "<group>"; };
+		B00000000000000000000053 /* ProductionExtractionServiceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProductionExtractionServiceTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -252,6 +258,7 @@
 				B00000000000000000000045 /* ExtractionOwnershipJournal.swift */,
 				B00000000000000000000046 /* ExtractionFileWriter.swift */,
 				B00000000000000000000048 /* StreamingExtractionEngine.swift */,
+				B00000000000000000000051 /* ExtractionOperationLifecycle.swift */,
 			);
 			path = Core;
 			sourceTree = "<group>";
@@ -321,6 +328,7 @@
 				B00000000000000000000044 /* ExtractionPreflightTests.swift */,
 				B00000000000000000000047 /* ExtractionFileWriterTests.swift */,
 				B00000000000000000000049 /* StreamingExtractionEngineTests.swift */,
+				B00000000000000000000053 /* ProductionExtractionServiceTests.swift */,
 			);
 			path = FlashPortTests;
 			sourceTree = "<group>";
@@ -476,8 +484,10 @@
 				C00000000000000000000045 /* ExtractionOwnershipJournal.swift in Sources */,
 				C00000000000000000000046 /* ExtractionFileWriter.swift in Sources */,
 				C00000000000000000000048 /* StreamingExtractionEngine.swift in Sources */,
+				C00000000000000000000051 /* ExtractionOperationLifecycle.swift in Sources */,
 				C00000000000000000000019 /* ISOFilePicker.swift in Sources */,
 				C0000000000000000000001A /* ISOInspectionService.swift in Sources */,
+				C00000000000000000000052 /* ProductionExtractionService.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -509,6 +519,7 @@
 				C00000000000000000000044 /* ExtractionPreflightTests.swift in Sources */,
 				C00000000000000000000047 /* ExtractionFileWriterTests.swift in Sources */,
 				C00000000000000000000049 /* StreamingExtractionEngineTests.swift in Sources */,
+				C00000000000000000000053 /* ProductionExtractionServiceTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

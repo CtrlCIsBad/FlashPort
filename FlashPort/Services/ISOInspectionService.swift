@@ -1,5 +1,8 @@
 import Foundation
 import UniformTypeIdentifiers
+#if canImport(Darwin)
+import Darwin
+#endif
 
 /// Bounded, synchronized storage for sanitized ISO inspection diagnostics.
 final class ISOInspectionDiagnosticLog: @unchecked Sendable {
@@ -74,6 +77,11 @@ protocol ISOInspecting: Sendable {
         cancellation: InspectionCancellationToken,
         onStageChange: @escaping @Sendable (ISOInspectionStage) -> Void
     ) -> ISOInspectionReport
+}
+
+protocol ISOExtractionSourcePreparing: Sendable {
+    func ensureExtractionSourceAvailable(_ metadata: ISOSelectedFileMetadata,
+                                         cancellation: InspectionCancellationToken) throws -> Bool
 }
 
 protocol ISOFileCoordinating: Sendable {
@@ -216,12 +224,38 @@ final class SystemISOFileCoordinator: ISOFileCoordinating, @unchecked Sendable {
 /// Chunked `FileHandle` reader keeping peak memory bounded while streaming multi-gigabyte ISOs.
 final class FileHandleChunkReader: ByteChunkReading {
     private let handle: FileHandle
+    private let fileURL: URL
     private var isClosed = false
     let expectedByteCount: UInt64?
 
     init(fileURL: URL, expectedByteCount: UInt64?) throws {
         self.handle = try FileHandle(forReadingFrom: fileURL)
+        self.fileURL = fileURL
         self.expectedByteCount = expectedByteCount
+    }
+
+    var currentSourceIdentity: ExtractionSourceIdentity? {
+        #if canImport(Darwin)
+        guard !isClosed else { return nil }
+        var opened = stat()
+        guard fstat(handle.fileDescriptor, &opened) == 0,
+              (opened.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG), opened.st_size >= 0 else { return nil }
+        let path = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
+        var named = stat()
+        guard path.withCString({ lstat($0, &named) }) == 0,
+              named.st_dev == opened.st_dev, named.st_ino == opened.st_ino,
+              (named.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else { return nil }
+        let modified = "\(opened.st_mtimespec.tv_sec):\(opened.st_mtimespec.tv_nsec):\(opened.st_ctimespec.tv_sec):\(opened.st_ctimespec.tv_nsec)"
+        return ExtractionSourceIdentity(
+            opaqueIdentifier: "\(opened.st_dev):\(opened.st_ino):\(opened.st_size):\(modified)",
+            byteCount: UInt64(opened.st_size),
+            deviceIdentifier: String(opened.st_dev),
+            fileIdentifier: String(opened.st_ino),
+            modificationIdentifier: modified,
+            resolvedPath: path)
+        #else
+        return nil
+        #endif
     }
 
     func readNextChunk(maxLength: Int) throws -> Data {
@@ -249,7 +283,7 @@ final class FileHandleChunkReader: ByteChunkReading {
 }
 
 /// Production implementation of `ISOInspecting` using public Foundation and UniformTypeIdentifiers APIs.
-struct SystemISOInspectionService: ISOInspecting {
+struct SystemISOInspectionService: ISOInspecting, ISOExtractionSourcePreparing {
     private let securityAccess: SecurityScopedAccessing
     private let coordinatorFactory: @Sendable () -> ISOFileCoordinating
     private let fileDownloader: ISOFileDownloading
@@ -434,6 +468,14 @@ struct SystemISOInspectionService: ISOInspecting {
         )
     }
 
+    func ensureExtractionSourceAvailable(_ metadata: ISOSelectedFileMetadata,
+                                         cancellation: InspectionCancellationToken) throws -> Bool {
+        guard !cancellation.isCancelled else { return false }
+        guard metadata.cloudClassification != .local else { return true }
+        return try ensureCloudFileAvailable(at: metadata.url,
+            classification: metadata.cloudClassification, cancellation: cancellation)
+    }
+
     func inspectISO(
         metadata: ISOSelectedFileMetadata,
         cancellation: InspectionCancellationToken,
@@ -478,12 +520,8 @@ struct SystemISOInspectionService: ISOInspecting {
         onStageChange(.waitingForProvider)
 
         let coordinator = coordinatorFactory()
-        cancellation.setCancelHandler {
-            coordinator.cancel()
-        }
-        defer {
-            cancellation.setCancelHandler(nil)
-        }
+        let cancellationRegistration = cancellation.addCancelHandler { coordinator.cancel() }
+        defer { cancellation.removeCancelHandler(cancellationRegistration) }
 
         var report: ISOInspectionReport?
 

@@ -84,6 +84,30 @@ final class ExtractionPreflightTests: XCTestCase {
         destination.invalidate()
     }
 
+    func testUnknownInternalMetadataRequiresIndependentRemovableEvidence() throws {
+        let sourceSession = try source(image())
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let destination = try ExtractionDestinationSession(destination: SelectedDestination(url: root, displayName: "test"))
+        let unknownInternal = DestinationVolumeMetadata(filesystemType: "FAT32", availableCapacity: 128 * 1024 * 1024,
+            isReadOnly: false, isInternal: nil, isRemovable: true, isLocal: true,
+            isVolumeRoot: true, providerStatus: .notConfirmedUbiquitous)
+        let withRemovableEvidence = ExtractionPreflight.evaluate(source: sourceSession,
+            sourceURL: URL(fileURLWithPath: "/source/image.iso"), destination: destination,
+            metadata: unknownInternal)
+        XCTAssertFalse(withRemovableEvidence.issues.contains { $0.kind == .providerUncertain })
+
+        let unknownWithoutEvidence = DestinationVolumeMetadata(filesystemType: "FAT32", availableCapacity: 128 * 1024 * 1024,
+            isReadOnly: false, isInternal: nil, isLocal: true,
+            isVolumeRoot: true, providerStatus: .notConfirmedUbiquitous)
+        let withoutRemovableEvidence = ExtractionPreflight.evaluate(source: sourceSession,
+            sourceURL: URL(fileURLWithPath: "/source/image.iso"), destination: destination,
+            metadata: unknownWithoutEvidence)
+        XCTAssertTrue(withoutRemovableEvidence.issues.contains { $0.kind == .providerUncertain })
+        destination.invalidate()
+    }
+
     func testUnknownAllocationReadOnlyRootAndSourceOverlapBlockReadiness() throws {
         let sourceSession = try source(image())
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)

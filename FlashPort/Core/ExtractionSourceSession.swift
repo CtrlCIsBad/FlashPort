@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 enum ExtractionReaderOwnership: Equatable, Sendable {
@@ -66,10 +67,25 @@ enum ExtractionSourceFilesystemKind: Equatable, Sendable {
 struct ExtractionSourceIdentity: Equatable, Sendable {
     let opaqueIdentifier: String?
     let byteCount: UInt64?
+    let deviceIdentifier: String?
+    let fileIdentifier: String?
+    let modificationIdentifier: String?
+    let resolvedPath: String?
 
-    init(opaqueIdentifier: String? = nil, byteCount: UInt64? = nil) {
+    init(opaqueIdentifier: String? = nil, byteCount: UInt64? = nil,
+         deviceIdentifier: String? = nil, fileIdentifier: String? = nil,
+         modificationIdentifier: String? = nil, resolvedPath: String? = nil) {
         self.opaqueIdentifier = opaqueIdentifier
         self.byteCount = byteCount
+        self.deviceIdentifier = deviceIdentifier
+        self.fileIdentifier = fileIdentifier
+        self.modificationIdentifier = modificationIdentifier
+        self.resolvedPath = resolvedPath
+    }
+
+    var isFreshOpenedObjectEvidence: Bool {
+        byteCount != nil && deviceIdentifier != nil && fileIdentifier != nil
+            && modificationIdentifier != nil && resolvedPath != nil
     }
 }
 
@@ -113,7 +129,7 @@ final class ExtractionSourceSession {
     private let limits: ExtractionResourceLimits
     var maximumCursorChunkBytes: Int { min(limits.maximumSourceChunkBytes, 64 * 1024) }
     private let ownership: ExtractionReaderOwnership
-    private let initialIdentity: ExtractionSourceIdentity?
+    let sourceIdentity: ExtractionSourceIdentity?
     private var state: State = .active
     private var didCloseReader = false
     private var hasEnumerated = false
@@ -153,7 +169,7 @@ final class ExtractionSourceSession {
         self.totalByteCount = totalByteCount
         self.limits = limits
         self.ownership = ownership
-        self.initialIdentity = sourceIdentity
+        self.sourceIdentity = sourceIdentity ?? reader.currentSourceIdentity
         self.filesystemReader = .iso9660(try ISO9660FilesystemReader(reader: reader, report: report,
             totalByteCount: totalByteCount, limits: limits.filesystemLimits))
         self.sourceFilesystemKind = .iso9660(.primary)
@@ -169,7 +185,7 @@ final class ExtractionSourceSession {
         self.totalByteCount = totalByteCount
         self.limits = limits
         self.ownership = ownership
-        self.initialIdentity = sourceIdentity
+        self.sourceIdentity = sourceIdentity ?? reader.currentSourceIdentity
         self.filesystemReader = .udf(UDFFilesystemReader(reader: reader, volume: udfVolume,
             totalByteCount: totalByteCount, limits: limits.filesystemLimits))
         self.sourceFilesystemKind = .udf
@@ -183,7 +199,7 @@ final class ExtractionSourceSession {
         self.totalByteCount = totalByteCount
         self.limits = limits
         self.ownership = ownership
-        self.initialIdentity = sourceIdentity
+        self.sourceIdentity = sourceIdentity ?? reader.currentSourceIdentity
         self.filesystemReader = .udf(UDFFilesystemReader(reader: reader, volume: udfDiscovery.metadata,
             totalByteCount: totalByteCount, limits: limits.filesystemLimits))
         self.sourceFilesystemKind = .udf
@@ -220,7 +236,7 @@ final class ExtractionSourceSession {
             enumerationFailure = (.incomplete, message)
             return .failure(.incomplete, message)
         }
-        if let initialLength = initialIdentity?.byteCount, initialLength != totalByteCount {
+        if let initialLength = sourceIdentity?.byteCount, initialLength != totalByteCount {
             closeReaderAfterUnlock = invalidateLocked()
             let message = "The source length differs from the session identity before enumeration."
             enumerationFailure = (.incomplete, message)
@@ -576,6 +592,33 @@ final class ExtractionSourceSession {
         }
     }
 
+    /// Computes a bounded full-source digest through the already-open reader. It is
+    /// consistency evidence for the requested verification policy, not an immutability claim.
+    func fullSourceSHA256(cancellation: InspectionCancellationToken) throws -> String {
+        lock.lock()
+        var closeReaderAfterUnlock = false
+        defer {
+            lock.unlock()
+            if closeReaderAfterUnlock { reader.close() }
+        }
+        guard state == .active else { throw ExtractionSourceSessionError.invalidated }
+        var hasher = SHA256()
+        var offset: UInt64 = 0
+        let chunkLimit = min(limits.maximumSourceChunkBytes, 512 * 1024)
+        while offset < totalByteCount {
+            guard !cancellation.isCancelled else { throw ExtractionCursorError.cancelled }
+            try requireCurrentReaderLengthLocked(closeAfterUnlock: &closeReaderAfterUnlock)
+            let count = Int(min(UInt64(chunkLimit), totalByteCount - offset))
+            guard let data = try reader.readSlice(at: offset, length: count), data.count == count else {
+                throw ExtractionCursorError.shortRead
+            }
+            hasher.update(data: data)
+            offset += UInt64(count)
+        }
+        try requireCurrentReaderLengthLocked(closeAfterUnlock: &closeReaderAfterUnlock)
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
     func cursorSourcePath(_ identifier: ExtractionCursorIdentifier) -> ExtractionRelativePath? {
         lock.lock(); defer { lock.unlock() }
         guard state == .active, let cursor = cursorStates[identifier.value],
@@ -609,15 +652,19 @@ final class ExtractionSourceSession {
             if closeReaderAfterUnlock { reader.close() }
         }
         guard state == .active else { throw ExtractionSourceSessionError.invalidated }
-        if let initialIdentity {
-            if let original = initialIdentity.opaqueIdentifier {
-                guard let currentIdentifier = current.opaqueIdentifier, currentIdentifier == original else {
+        if let original = sourceIdentity {
+            if original.isFreshOpenedObjectEvidence {
+                guard current == original else {
                     closeReaderAfterUnlock = invalidateLocked()
                     throw ExtractionSourceSessionError.sourceIdentityChanged
                 }
-            }
-            if let originalLength = initialIdentity.byteCount {
-                guard let currentLength = current.byteCount, currentLength == originalLength else {
+            } else {
+                if let originalIdentifier = original.opaqueIdentifier,
+                   current.opaqueIdentifier != originalIdentifier {
+                    closeReaderAfterUnlock = invalidateLocked()
+                    throw ExtractionSourceSessionError.sourceIdentityChanged
+                }
+                if let originalLength = original.byteCount, current.byteCount != originalLength {
                     closeReaderAfterUnlock = invalidateLocked()
                     throw ExtractionSourceSessionError.sourceIdentityChanged
                 }
@@ -781,6 +828,12 @@ final class ExtractionSourceSession {
     }
 
     private func requireCurrentReaderLengthLocked(closeAfterUnlock: inout Bool) throws {
+        if let original = sourceIdentity, original.isFreshOpenedObjectEvidence {
+            guard let current = reader.currentSourceIdentity, current == original else {
+                closeAfterUnlock = invalidateLocked()
+                throw ExtractionCursorError.sourceChanged
+            }
+        }
         if let current = reader.expectedByteCount, current != totalByteCount {
             closeAfterUnlock = invalidateLocked()
             throw ExtractionCursorError.sourceChanged

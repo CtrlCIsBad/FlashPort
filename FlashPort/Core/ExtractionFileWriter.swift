@@ -123,6 +123,13 @@ final class ExtractionFileWriter {
         return destination.cleanupOwnedEntries(using: journal)
     }
 
+    func verifyDestinationReadback(of written: ExtractionWrittenFile,
+                                   cancellation: InspectionCancellationToken) throws -> Bool {
+        guard !written.isIndependentReadbackVerification else { return false }
+        return try destination.verifyWrittenFile(at: written.path, expectedByteCount: written.byteCount,
+            expectedSHA256: written.incrementalSHA256, journal: journal, cancellation: cancellation)
+    }
+
     private func fail(_ code: ExtractionFailureCode, _ path: ExtractionRelativePath, _ message: String,
                       cancellation: InspectionCancellationToken,
                       onCleanup: ((Bool) -> Void)?) throws -> ExtractionWrittenFile {

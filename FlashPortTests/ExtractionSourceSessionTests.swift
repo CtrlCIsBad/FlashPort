@@ -7,6 +7,7 @@ final class ExtractionSourceSessionTests: XCTestCase {
     private final class SliceReader: ByteChunkReading {
         let data: Data
         var expectedOverride: UInt64?
+        var identityOverride: ExtractionSourceIdentity?
         var requests: [(UInt64, Int)] = []
         var shortReadOffsets = Set<UInt64>()
         var failingOffsets = Set<UInt64>()
@@ -17,6 +18,7 @@ final class ExtractionSourceSessionTests: XCTestCase {
             expectedOverride = expectedByteCount
         }
         var expectedByteCount: UInt64? { expectedOverride ?? UInt64(data.count) }
+        var currentSourceIdentity: ExtractionSourceIdentity? { identityOverride }
         func readNextChunk(maxLength: Int) throws -> Data { Data() }
         func readSlice(at offset: UInt64, length: Int) throws -> Data? {
             requests.append((offset, length))
@@ -329,6 +331,29 @@ final class ExtractionSourceSessionTests: XCTestCase {
             XCTAssertEqual($0 as? ExtractionCursorError, .sessionInvalidated)
         }
         XCTAssertEqual(lengthReader.closeCount, 1)
+    }
+
+    func testFreshOpenedIdentityDetectsMetadataChangeEvenWhenLengthIsUnchanged() throws {
+        let image = makeImage()
+        let initial = ExtractionSourceIdentity(opaqueIdentifier: "dev:1 inode:10 mtime:1",
+            byteCount: UInt64(image.count), deviceIdentifier: "1", fileIdentifier: "10",
+            modificationIdentifier: "1", resolvedPath: "/source/image.iso")
+        let reader = SliceReader(image)
+        reader.identityOverride = initial
+        let session = try makeSession(image, reader: reader, ownership: .session, sourceIdentity: initial)
+        let inventory = try XCTUnwrap(session.enumerate(cancellation: InspectionCancellationToken()).value)
+        let entry = try XCTUnwrap(inventory.entries.first { $0.entry.path.value == "single.bin" })
+        let cursor = try session.makeFileCursor(for: entry.identifier, cancellation: InspectionCancellationToken())
+        reader.identityOverride = ExtractionSourceIdentity(opaqueIdentifier: "dev:1 inode:10 mtime:2",
+            byteCount: UInt64(image.count), deviceIdentifier: "1", fileIdentifier: "10",
+            modificationIdentifier: "2", resolvedPath: "/source/image.iso")
+        XCTAssertThrowsError(try cursor.readNext(cancellation: InspectionCancellationToken())) {
+            XCTAssertEqual($0 as? ExtractionCursorError, .sourceChanged)
+        }
+        XCTAssertThrowsError(try session.validateSourceIdentity(reader.currentSourceIdentity!)) {
+            XCTAssertEqual($0 as? ExtractionSourceSessionError, .invalidated)
+        }
+        XCTAssertEqual(reader.closeCount, 1)
     }
 
     func testReleasedCursorsDoNotExhaustSessionCursorLimit() throws {

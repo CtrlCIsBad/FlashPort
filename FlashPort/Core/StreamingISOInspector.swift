@@ -5,9 +5,15 @@ import Foundation
 /// large-ISO streaming and error/cancellation paths can be unit tested without disk files.
 protocol ByteChunkReading {
     var expectedByteCount: UInt64? { get }
+    /// Fresh evidence from the opened object, when the reader can provide it.
+    var currentSourceIdentity: ExtractionSourceIdentity? { get }
     func readNextChunk(maxLength: Int) throws -> Data
     func readSlice(at offset: UInt64, length: Int) throws -> Data?
     func close()
+}
+
+extension ByteChunkReading {
+    var currentSourceIdentity: ExtractionSourceIdentity? { nil }
 }
 
 /// Thread-safe cancellation flag with an optional hook for cancelling an in-flight
@@ -15,7 +21,8 @@ protocol ByteChunkReading {
 final class InspectionCancellationToken: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
-    private var cancelHandler: (() -> Void)?
+    private let legacyHandlerID = UUID()
+    private var cancelHandlers: [UUID: () -> Void] = [:]
 
     var isCancelled: Bool {
         lock.lock()
@@ -26,22 +33,38 @@ final class InspectionCancellationToken: @unchecked Sendable {
     func setCancelHandler(_ handler: (() -> Void)?) {
         lock.lock()
         let alreadyCancelled = cancelled
-        cancelHandler = handler
+        cancelHandlers.removeValue(forKey: legacyHandlerID)
+        if !alreadyCancelled, let handler { cancelHandlers[legacyHandlerID] = handler }
         lock.unlock()
 
-        if alreadyCancelled {
-            handler?()
-        }
+        if alreadyCancelled, let handler { handler() }
+    }
+
+    @discardableResult
+    func addCancelHandler(_ handler: @escaping () -> Void) -> UUID {
+        let id = UUID()
+        lock.lock()
+        let alreadyCancelled = cancelled
+        if !alreadyCancelled { cancelHandlers[id] = handler }
+        lock.unlock()
+        if alreadyCancelled { handler() }
+        return id
+    }
+
+    func removeCancelHandler(_ id: UUID) {
+        lock.lock()
+        cancelHandlers.removeValue(forKey: id)
+        lock.unlock()
     }
 
     func cancel() {
         lock.lock()
         cancelled = true
-        let handler = cancelHandler
-        cancelHandler = nil
+        let handlers = Array(cancelHandlers.values)
+        cancelHandlers.removeAll(keepingCapacity: false)
         lock.unlock()
 
-        handler?()
+        handlers.forEach { $0() }
     }
 }
 
