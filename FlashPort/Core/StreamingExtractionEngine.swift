@@ -175,7 +175,7 @@ final class StreamingExtractionEngine {
                         preflight: preflight, cancellation: cancellation,
                         onBytesWritten: { fileBytes in
                             let (absolute, overflow) = fileStart.addingReportingOverflow(fileBytes)
-                            if overflow || absolute > inventory.totalLogicalFileBytes {
+                            if overflow || absolute > self.inventory.totalLogicalFileBytes {
                                 progressOverflow = true
                                 return
                             }
