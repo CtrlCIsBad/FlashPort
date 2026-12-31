@@ -67,12 +67,13 @@ final class ExtractionFileWriter {
                 "Cursor, validated inventory, and destination path are not from the same successful source validation.",
                 cancellation: cancellation, onCleanup: onCleanup)
         }
+        let chunkBytes = min(limits.maximumSourceChunkBytes, cursor.maximumChunkBytes, 64 * 1024)
         do {
             return try destination.writeSequentialFile(at: path, expectedByteCount: expected,
-                journal: journal, maximumChunkBytes: min(limits.maximumSourceChunkBytes, 64 * 1024),
+                journal: journal, maximumChunkBytes: chunkBytes,
                 maximumPathDepth: limits.maximumPathDepth, maximumPathLength: limits.maximumPathLength,
                 cancellation: cancellation, onBytesWritten: onBytesWritten) {
-                    try cursor.readNext(maximumBytes: min(limits.maximumSourceChunkBytes, 64 * 1024),
+                    try cursor.readNext(maximumBytes: chunkBytes,
                                         cancellation: cancellation)
                 }
         } catch {

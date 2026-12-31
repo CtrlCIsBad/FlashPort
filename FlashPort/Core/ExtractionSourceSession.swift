@@ -111,6 +111,7 @@ final class ExtractionSourceSession {
     private let sourceDiagnostics: [String]
     private let totalByteCount: UInt64
     private let limits: ExtractionResourceLimits
+    var maximumCursorChunkBytes: Int { min(limits.maximumSourceChunkBytes, 64 * 1024) }
     private let ownership: ExtractionReaderOwnership
     private let initialIdentity: ExtractionSourceIdentity?
     private var state: State = .active
