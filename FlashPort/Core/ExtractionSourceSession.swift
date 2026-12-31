@@ -91,6 +91,7 @@ final class ExtractionSourceSession {
     private enum State: Equatable { case active, invalidated }
     private struct CursorState {
         let entryID: UUID
+        let sourcePath: ExtractionRelativePath
         let logicalSize: UInt64
         var logicalPosition: UInt64 = 0
         var extentIndex = 0
@@ -116,6 +117,7 @@ final class ExtractionSourceSession {
     private var didCloseReader = false
     private var hasEnumerated = false
     private var committedInventory: ExtractionSourceInventory?
+    private var validatedInventoryID: UUID?
     private var committedSelection: ISO9660FilesystemViewSelection?
     private enum TrustedFile {
         case iso9660(ISO9660FilesystemEntry)
@@ -449,6 +451,7 @@ final class ExtractionSourceSession {
             } catch {
                 return .failure(.incomplete, "The source length changed during extraction inventory validation.")
             }
+            validatedInventoryID = validated.validationID
             return .success(validated, selection: committedSelection)
         } catch let error as ExtractionInventoryValidationError {
             return .failure(error.status, error.message)
@@ -526,8 +529,33 @@ final class ExtractionSourceSession {
             throw ExtractionSourceSessionError.fileEntryRejected(.unsupported,
                 "The extraction entry exceeds the configured extent limit.")
         }
-        cursorStates[cursorIdentifier.value] = CursorState(entryID: identifier.value, logicalSize: entry.logicalSize)
+        let trustedInventoryEntry = try Self.inventoryEntry(for: entry)
+        cursorStates[cursorIdentifier.value] = CursorState(entryID: identifier.value,
+            sourcePath: trustedInventoryEntry.path, logicalSize: entry.logicalSize)
         return ExtractionFileCursor(session: self, identifier: cursorIdentifier)
+    }
+
+    func cursorSourcePath(_ identifier: ExtractionCursorIdentifier) -> ExtractionRelativePath? {
+        lock.lock(); defer { lock.unlock() }
+        guard state == .active, let cursor = cursorStates[identifier.value],
+              let entry = committedFiles[cursor.entryID], entry.isRegularFile,
+              entry.logicalSize == cursor.logicalSize else { return nil }
+        return cursor.sourcePath
+    }
+
+    func cursorSourceIdentifier(_ identifier: ExtractionCursorIdentifier) -> ExtractionEntryIdentifier? {
+        lock.lock(); defer { lock.unlock() }
+        guard state == .active, let cursor = cursorStates[identifier.value],
+              committedFiles[cursor.entryID] != nil else { return nil }
+        return ExtractionEntryIdentifier(sessionID: sessionID, value: cursor.entryID)
+    }
+
+    func cursorIsAuthorized(_ identifier: ExtractionCursorIdentifier, validationID: UUID) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard state == .active, validatedInventoryID == validationID,
+              let cursor = cursorStates[identifier.value], let entry = committedFiles[cursor.entryID],
+              entry.isRegularFile, entry.logicalSize == cursor.logicalSize else { return false }
+        return true
     }
 
     /// Compares public lifecycle metadata before a later coordinated read phase. A match
@@ -575,6 +603,7 @@ final class ExtractionSourceSession {
         committedFiles.removeAll(keepingCapacity: false)
         cursorStates.removeAll(keepingCapacity: false)
         committedInventory = nil
+        validatedInventoryID = nil
         if ownership == .session && !didCloseReader {
             didCloseReader = true
             return true

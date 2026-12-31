@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 #if canImport(Darwin)
 import Darwin
@@ -69,6 +70,7 @@ final class SystemExtractionDestinationCoordinator: ExtractionDestinationCoordin
 protocol ExtractionDestinationFileOperations: Sendable {
     func openRoot(_ path: String) -> Int32
     func close(_ descriptor: Int32)
+    func closeChecked(_ descriptor: Int32) -> Int32
     func statDescriptor(_ descriptor: Int32, _ value: inout stat) -> Int32
     func statVolume(_ descriptor: Int32, _ value: inout statvfs) -> Int32
     func openDirectory(_ name: String, relativeTo descriptor: Int32) -> Int32
@@ -82,6 +84,9 @@ protocol ExtractionDestinationFileOperations: Sendable {
     func removeFile(_ name: String, relativeTo descriptor: Int32) -> Int32
     func removeDirectory(_ name: String, relativeTo descriptor: Int32) -> Int32
 }
+extension ExtractionDestinationFileOperations {
+    func closeChecked(_ descriptor: Int32) -> Int32 { close(descriptor); return 0 }
+}
 
 struct SystemExtractionDestinationFileOperations: ExtractionDestinationFileOperations {
     func openRoot(_ path: String) -> Int32 {
@@ -92,8 +97,13 @@ struct SystemExtractionDestinationFileOperations: ExtractionDestinationFileOpera
         #endif
     }
     func close(_ descriptor: Int32) {
+        _ = closeChecked(descriptor)
+    }
+    func closeChecked(_ descriptor: Int32) -> Int32 {
         #if canImport(Darwin)
-        _ = Darwin.close(descriptor)
+        return Darwin.close(descriptor)
+        #else
+        return -1
         #endif
     }
     func statDescriptor(_ descriptor: Int32, _ value: inout stat) -> Int32 {
@@ -282,6 +292,411 @@ final class ExtractionDestinationSession {
             }
             return existing
         }
+    }
+
+    /// Streams one regular file under a single coordinated root window. No descriptor escapes
+    /// this method, and each source chunk remains bounded by `maximumChunkBytes`.
+    func writeSequentialFile(at path: ExtractionRelativePath, expectedByteCount: UInt64,
+                             journal: ExtractionOwnershipJournal, maximumChunkBytes: Int,
+                             maximumPathDepth: Int, maximumPathLength: Int,
+                             cancellation: InspectionCancellationToken,
+                             nextChunk: () throws -> ExtractionCursorChunk) throws -> ExtractionWrittenFile {
+        guard journal.destinationSessionID == sessionID else { throw ExtractionDestinationError.invalidated }
+        guard maximumChunkBytes > 0, maximumChunkBytes <= 64 * 1024 else {
+            throw ExtractionDestinationError.unsupported("Source chunk limit must be between 1 byte and 64 KiB.")
+        }
+        guard !path.components.isEmpty, path.depth <= maximumPathDepth, path.utf8Length <= maximumPathLength,
+              path.components.allSatisfy(Self.isSafeComponent) else {
+            throw ExtractionDestinationError.unsafePath(path.value)
+        }
+        return try withRoot(mode: .write, cancellation: cancellation) { root in
+            var rootInfo = stat()
+            try Self.check(operations.statDescriptor(root, &rootInfo), operation: "fstat", path: nil)
+            let parentResult = try openOrCreateOwnedParent(path.components, root: root, rootDevice: rootInfo.st_dev,
+                journal: journal, cancellation: cancellation)
+            let parent = parentResult.descriptor
+            defer { if parentResult.ownsDescriptor { operations.close(parent) } }
+            let leaf = path.components[path.components.count - 1]
+            guard Self.isSafeComponent(leaf) else { throw ExtractionDestinationError.unsafePath(path.value) }
+            let recordID = try journal.reserve(path: path, kind: .regularFile, expectedByteCount: expectedByteCount)
+            let descriptor = operations.createExclusiveFile(leaf, relativeTo: parent)
+            let createError = errno
+            guard descriptor >= 0 else {
+                if createError == EINTR { try journal.markUncertain(recordID) }
+                else { try journal.markNotCreated(recordID) }
+                throw Self.system("openat(O_CREAT|O_EXCL|O_NOFOLLOW)", path.value, createError)
+            }
+            var fileDescriptor: Int32? = descriptor
+            do {
+                try journal.markCreated(recordID)
+                let initialIdentity = try Self.validatedFileIdentity(descriptor: descriptor, parent: parent, leaf: leaf,
+                    rootDevice: rootInfo.st_dev, path: path.value, operations: operations)
+                try journal.markProvisional(recordID, identity: initialIdentity, bytesWritten: 0)
+
+                var written: UInt64 = 0
+                var hasher = SHA256()
+                var reachedEOF = false
+                while !reachedEOF {
+                    if cancellation.isCancelled { throw ExtractionDestinationError.cancelled }
+                    let chunk = try nextChunk()
+                    guard chunk.logicalOffset == written, chunk.data.count <= maximumChunkBytes,
+                          chunk.data.count > 0 || chunk.isEOF else {
+                        throw ExtractionDestinationError.system(operation: "source cursor contract", relativePath: path.value,
+                            code: EIO, message: "Source returned an empty, oversized, or non-sequential chunk.")
+                    }
+                    let (nextWritten, overflow) = written.addingReportingOverflow(UInt64(chunk.data.count))
+                    guard !overflow, nextWritten <= expectedByteCount else {
+                        throw ExtractionDestinationError.system(operation: "byte count", relativePath: path.value,
+                            code: EOVERFLOW, message: "Source bytes exceed the declared file size.")
+                    }
+                    var offset = 0
+                    while offset < chunk.data.count {
+                        if cancellation.isCancelled { throw ExtractionDestinationError.cancelled }
+                        let result = chunk.data.withUnsafeBytes { raw -> Int in
+                            guard let base = raw.baseAddress else { return -1 }
+                            return operations.write(descriptor, bytes: base.advanced(by: offset), count: chunk.data.count - offset)
+                        }
+                        let writeError = result < 0 ? errno : 0
+                        if result < 0 && writeError == EINTR { continue }
+                        guard result > 0, result <= chunk.data.count - offset else {
+                            throw Self.system("write", path.value, result == 0 ? EIO : (result < 0 ? writeError : EIO))
+                        }
+                        offset += result
+                        // Keep the journal's partial byte count current even if the next
+                        // write call fails before the source chunk has been fully consumed.
+                        try journal.updateBytesWritten(recordID, bytesWritten: written + UInt64(offset))
+                    }
+                    if !chunk.data.isEmpty { hasher.update(data: chunk.data) }
+                    written = nextWritten
+                    try journal.updateBytesWritten(recordID, bytesWritten: written)
+                    reachedEOF = chunk.isEOF
+                }
+                guard written == expectedByteCount else {
+                    throw ExtractionDestinationError.system(operation: "byte count", relativePath: path.value,
+                        code: EIO, message: "Source ended before the declared file size.")
+                }
+                if cancellation.isCancelled { throw ExtractionDestinationError.cancelled }
+                while true {
+                    if cancellation.isCancelled { throw ExtractionDestinationError.cancelled }
+                    let syncResult = operations.synchronize(descriptor)
+                    let syncError = syncResult == 0 ? 0 : errno
+                    if syncResult != 0 && syncError == EINTR { continue }
+                    guard syncResult == 0 else { throw Self.system("fsync", path.value, syncError) }
+                    break
+                }
+                // FAT-family files may receive a new inode at sync. Accept the transition only
+                // when fstat on this still-open descriptor agrees with a no-follow fstatat.
+                let synchronizedIdentity = try Self.validatedFileIdentity(descriptor: descriptor, parent: parent,
+                    leaf: leaf, rootDevice: rootInfo.st_dev, expectedSize: expectedByteCount,
+                    path: path.value, operations: operations)
+                try journal.markSynchronized(recordID, identity: synchronizedIdentity, bytesWritten: written)
+                let closeResult = operations.closeChecked(descriptor)
+                let closeError = closeResult == 0 ? 0 : errno
+                fileDescriptor = nil
+                guard closeResult == 0 else { throw Self.system("close", path.value, closeError) }
+                let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+                return ExtractionWrittenFile(path: path, byteCount: written, incrementalSHA256: digest,
+                                             isIndependentReadbackVerification: false)
+            } catch {
+                if let stillOpen = fileDescriptor {
+                    do {
+                        let current = try Self.validatedFileIdentity(descriptor: stillOpen, parent: parent, leaf: leaf,
+                            rootDevice: rootInfo.st_dev, path: path.value, operations: operations)
+                        let written = journal.record(at: path)?.bytesWritten ?? 0
+                        try journal.markProvisional(recordID, identity: current, bytesWritten: written)
+                    } catch {
+                        try? journal.markUncertain(recordID)
+                    }
+                    let closeResult = operations.closeChecked(stillOpen)
+                    let closeError = closeResult == 0 ? 0 : errno
+                    fileDescriptor = nil
+                    if closeResult != 0 {
+                        throw ExtractionDestinationError.system(operation: "close after failure", relativePath: path.value,
+                            code: closeError, message: "Original operation failed (\(String(describing: error))); close also failed.")
+                    }
+                }
+                throw error
+            }
+        }
+    }
+
+    /// Removes only journaled operation-owned entries, in reverse creation order. Cancellation
+    /// is deliberately ignored here. This does not provide atomic protection from hostile renames.
+    func cleanupOwnedEntries(using journal: ExtractionOwnershipJournal) -> ExtractionCleanupOutcome {
+        guard journal.destinationSessionID == sessionID else {
+            return .incomplete(removedPartialFileCount: 0, remainingPartialFileCount: nil,
+                message: "Ownership journal does not belong to this destination session; no cleanup was attempted.")
+        }
+        let records = journal.snapshot()
+        let candidates = records.filter { $0.state != .notCreated && $0.state != .removed }
+        guard !candidates.isEmpty else { return .completed(removedPartialFileCount: 0) }
+        var removedFiles: UInt64 = 0
+        var issues: [String] = []
+        var issueCount = 0
+        func recordIssue(_ message: String) {
+            issueCount += 1
+            if issues.count < 64 { issues.append(String(message.prefix(512))) }
+        }
+        do {
+            try withRoot(mode: .write, cancellation: InspectionCancellationToken(), cleanup: true) { root in
+                var rootInfo = stat()
+                try Self.check(operations.statDescriptor(root, &rootInfo), operation: "fstat", path: nil)
+                for record in candidates.reversed() {
+                    guard Self.isSafeComponent(record.path.components.last ?? "") else {
+                        recordIssue("Unsafe journal path was left untouched: \(record.path.value)")
+                        continue
+                    }
+                    let identity: ExtractionOwnedIdentity
+                    switch record.state {
+                    case .provisional(let value), .synchronized(let value): identity = value
+                    case .creationPending, .ownershipUncertain:
+                        recordIssue("Ownership is uncertain; entry was left untouched: \(record.path.value)")
+                        continue
+                    case .notCreated, .removed: continue
+                    }
+                    let parent: (descriptor: Int32, ownsDescriptor: Bool)
+                    do {
+                        parent = try openExistingParent(record.path.components, root: root,
+                            rootDevice: rootInfo.st_dev, journal: journal)
+                    } catch {
+                        recordIssue("Owned parent identity could not be re-established: \(record.path.value)")
+                        continue
+                    }
+                    defer { if parent.ownsDescriptor { operations.close(parent.descriptor) } }
+                    let leaf = record.path.components[record.path.components.count - 1]
+                    var entryInfo = stat()
+                    let statResult = operations.statEntry(leaf, relativeTo: parent.descriptor, &entryInfo)
+                    let statError = errno
+                    if statResult != 0 && statError == ENOENT {
+                        try journal.markRemoved(record.id)
+                        continue
+                    }
+                    guard statResult == 0, entryInfo.st_dev == rootInfo.st_dev,
+                          ExtractionOwnedIdentity(device: UInt64(entryInfo.st_dev), inode: UInt64(entryInfo.st_ino)) == identity,
+                          (entryInfo.st_mode & mode_t(S_IFMT)) == (record.kind == .directory ? mode_t(S_IFDIR) : mode_t(S_IFREG)) else {
+                        recordIssue("Entry identity or type changed; entry was left untouched: \(record.path.value)")
+                        continue
+                    }
+                    if record.kind == .directory {
+                        var finalInfo = stat()
+                        let finalResult = operations.statEntry(leaf, relativeTo: parent.descriptor, &finalInfo)
+                        let finalError = finalResult == 0 ? 0 : errno
+                        guard finalResult == 0, finalError == 0,
+                              ExtractionOwnedIdentity(device: UInt64(finalInfo.st_dev), inode: UInt64(finalInfo.st_ino)) == identity,
+                              (finalInfo.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR) else {
+                            recordIssue("Directory identity changed before removal: \(record.path.value)")
+                            continue
+                        }
+                    } else {
+                        var finalInfo = stat()
+                        let finalResult = operations.statEntry(leaf, relativeTo: parent.descriptor, &finalInfo)
+                        let finalError = finalResult == 0 ? 0 : errno
+                        guard finalResult == 0, finalError == 0,
+                              ExtractionOwnedIdentity(device: UInt64(finalInfo.st_dev), inode: UInt64(finalInfo.st_ino)) == identity,
+                              (finalInfo.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else {
+                            recordIssue("File identity changed immediately before removal: \(record.path.value)")
+                            continue
+                        }
+                    }
+                    let removeResult = record.kind == .directory
+                        ? operations.removeDirectory(leaf, relativeTo: parent.descriptor)
+                        : operations.removeFile(leaf, relativeTo: parent.descriptor)
+                    let removeError = removeResult == 0 ? 0 : errno
+                    guard removeResult == 0 else {
+                        recordIssue("Removal failed for \(record.path.value) (errno \(removeError)); entry was not recursively removed.")
+                        continue
+                    }
+                    var absentInfo = stat()
+                    let absentResult = operations.statEntry(leaf, relativeTo: parent.descriptor, &absentInfo)
+                    let absentError = errno
+                    guard absentResult != 0, absentError == ENOENT else {
+                        recordIssue("Removal could not be verified for \(record.path.value).")
+                        continue
+                    }
+                    try journal.markRemoved(record.id)
+                    if record.kind == .regularFile { removedFiles += 1 }
+                }
+            }
+        } catch {
+            recordIssue("Coordinated cleanup failed: \(String(describing: error))")
+        }
+        if issueCount > issues.count {
+            issues.append("\(issueCount - issues.count) additional cleanup issue(s) were recorded in the ownership journal.")
+        }
+        if issues.isEmpty { return .completed(removedPartialFileCount: removedFiles) }
+        let remainingFiles = journal.snapshot().filter { $0.kind == .regularFile && $0.state != .removed && $0.state != .notCreated }.count
+        return .incomplete(removedPartialFileCount: removedFiles, remainingPartialFileCount: UInt64(remainingFiles),
+            message: issues.joined(separator: "; "))
+    }
+
+    private func openOrCreateOwnedParent(_ components: [String], root: Int32, rootDevice: dev_t,
+                                         journal: ExtractionOwnershipJournal,
+                                         cancellation: InspectionCancellationToken) throws -> (descriptor: Int32, ownsDescriptor: Bool) {
+        guard components.count > 1 else { return (root, false) }
+        var current = root
+        var ownsCurrent = false
+        func closeCurrent() {
+            guard ownsCurrent else { return }
+            operations.close(current)
+            ownsCurrent = false
+        }
+        defer { closeCurrent() }
+        var prefix: [String] = []
+        for component in components.dropLast() {
+            if cancellation.isCancelled { throw ExtractionDestinationError.cancelled }
+            guard Self.isSafeComponent(component) else { throw ExtractionDestinationError.unsafePath(component) }
+            prefix.append(component)
+            let prefixPath = try ExtractionRelativePath(prefix.joined(separator: "/"))
+            var info = stat()
+            let statResult = operations.statEntry(component, relativeTo: current, &info)
+            let statError = errno
+            let journalRecord = journal.record(at: prefixPath)
+            if statResult != 0 && statError == ENOENT {
+                if journalRecord != nil {
+                    throw ExtractionDestinationError.cleanupIncomplete("Previously owned parent disappeared: \(prefixPath.value)")
+                }
+                let recordID = try journal.reserve(path: prefixPath, kind: .directory)
+                let created = operations.createDirectory(component, relativeTo: current)
+                let createError = created == 0 ? 0 : errno
+                guard created == 0 else {
+                    if createError == EINTR { try journal.markUncertain(recordID) }
+                    else { try journal.markNotCreated(recordID) }
+                    throw Self.system("mkdirat", prefixPath.value, createError)
+                }
+                try journal.markCreated(recordID)
+                let entryResult = operations.statEntry(component, relativeTo: current, &info)
+                let entryError = entryResult == 0 ? 0 : errno
+                guard entryResult == 0, info.st_dev == rootDevice,
+                      (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR) else {
+                    try? journal.markUncertain(recordID)
+                    throw entryResult == 0 ? ExtractionDestinationError.mountChanged(prefixPath.value)
+                        : Self.system("fstatat after mkdirat", prefixPath.value, entryError)
+                }
+                let identity = ExtractionOwnedIdentity(device: UInt64(info.st_dev), inode: UInt64(info.st_ino))
+                try journal.markProvisional(recordID, identity: identity)
+                let opened = try Self.openDirectory(component, relativeTo: current, operations: operations, path: prefixPath.value)
+                var openedInfo = stat()
+                let openedResult = operations.statDescriptor(opened, &openedInfo)
+                let openedError = openedResult == 0 ? 0 : errno
+                guard openedResult == 0, openedInfo.st_dev == info.st_dev, openedInfo.st_ino == info.st_ino else {
+                    operations.close(opened)
+                    try? journal.markUncertain(recordID)
+                    throw openedResult == 0 ? ExtractionDestinationError.rootReplaced
+                        : Self.system("fstat opened directory", prefixPath.value, openedError)
+                }
+                closeCurrent()
+                current = opened
+                ownsCurrent = true
+                continue
+            }
+            guard statResult == 0, let journalRecord,
+                  journalRecord.kind == .directory,
+                  let expected = Self.identity(from: journalRecord.state),
+                  expected == ExtractionOwnedIdentity(device: UInt64(info.st_dev), inode: UInt64(info.st_ino)),
+                  info.st_dev == rootDevice, (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR) else {
+                if statResult == 0 { throw ExtractionDestinationError.occupied(prefixPath.value) }
+                throw Self.system("fstatat parent", prefixPath.value, statError)
+            }
+            let opened = try Self.openDirectory(component, relativeTo: current, operations: operations, path: prefixPath.value)
+            var openedInfo = stat()
+            let openedResult = operations.statDescriptor(opened, &openedInfo)
+            let openedError = openedResult == 0 ? 0 : errno
+            guard openedResult == 0, openedInfo.st_dev == info.st_dev, openedInfo.st_ino == info.st_ino else {
+                operations.close(opened)
+                throw openedResult == 0 ? ExtractionDestinationError.rootReplaced
+                    : Self.system("fstat opened owned directory", prefixPath.value, openedError)
+            }
+            closeCurrent()
+            current = opened
+            ownsCurrent = true
+        }
+        let result = (current, ownsCurrent)
+        ownsCurrent = false
+        return result
+    }
+
+    private func openExistingParent(_ components: [String], root: Int32, rootDevice: dev_t,
+                                    journal: ExtractionOwnershipJournal) throws -> (descriptor: Int32, ownsDescriptor: Bool) {
+        guard components.count > 1 else { return (root, false) }
+        var current = root
+        var ownsCurrent = false
+        func closeCurrent() {
+            guard ownsCurrent else { return }
+            operations.close(current)
+            ownsCurrent = false
+        }
+        defer { closeCurrent() }
+        var prefix: [String] = []
+        for component in components.dropLast() {
+            guard Self.isSafeComponent(component) else { throw ExtractionDestinationError.unsafePath(component) }
+            prefix.append(component)
+            let prefixPath = try ExtractionRelativePath(prefix.joined(separator: "/"))
+            guard let record = journal.record(at: prefixPath), record.kind == .directory,
+                  let expected = Self.identity(from: record.state) else {
+                throw ExtractionDestinationError.cleanupIncomplete("Parent ownership is unavailable: \(prefixPath.value)")
+            }
+            var entryInfo = stat()
+            let statResult = operations.statEntry(component, relativeTo: current, &entryInfo)
+            let statError = statResult == 0 ? 0 : errno
+            guard statResult == 0, entryInfo.st_dev == rootDevice,
+                  ExtractionOwnedIdentity(device: UInt64(entryInfo.st_dev), inode: UInt64(entryInfo.st_ino)) == expected,
+                  (entryInfo.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR) else {
+                throw statResult == 0 ? ExtractionDestinationError.cleanupIncomplete("Parent identity changed: \(prefixPath.value)")
+                    : Self.system("fstatat cleanup parent", prefixPath.value, statError)
+            }
+            let opened = try Self.openDirectory(component, relativeTo: current, operations: operations, path: prefixPath.value)
+            var openedInfo = stat()
+            let openedResult = operations.statDescriptor(opened, &openedInfo)
+            let openedError = openedResult == 0 ? 0 : errno
+            guard openedResult == 0, openedInfo.st_dev == entryInfo.st_dev, openedInfo.st_ino == entryInfo.st_ino else {
+                operations.close(opened)
+                throw openedResult == 0 ? ExtractionDestinationError.cleanupIncomplete("Opened cleanup parent identity changed.")
+                    : Self.system("fstat cleanup parent", prefixPath.value, openedError)
+            }
+            closeCurrent()
+            current = opened
+            ownsCurrent = true
+        }
+        let result = (current, ownsCurrent)
+        ownsCurrent = false
+        return result
+    }
+
+    private static func identity(from state: ExtractionOwnershipState) -> ExtractionOwnedIdentity? {
+        switch state {
+        case .provisional(let identity), .synchronized(let identity): return identity
+        case .creationPending, .ownershipUncertain, .notCreated, .removed: return nil
+        }
+    }
+
+    private static func validatedFileIdentity(descriptor: Int32, parent: Int32, leaf: String, rootDevice: dev_t,
+                                              expectedSize: UInt64? = nil, path: String,
+                                              operations: ExtractionDestinationFileOperations) throws -> ExtractionOwnedIdentity {
+        guard isSafeComponent(leaf) else { throw ExtractionDestinationError.unsafePath(path) }
+        var descriptorInfo = stat()
+        let descriptorResult = operations.statDescriptor(descriptor, &descriptorInfo)
+        let descriptorError = descriptorResult == 0 ? 0 : errno
+        guard descriptorResult == 0 else { throw system("fstat", path, descriptorError) }
+        var entryInfo = stat()
+        let entryResult = operations.statEntry(leaf, relativeTo: parent, &entryInfo)
+        let entryError = entryResult == 0 ? 0 : errno
+        guard entryResult == 0 else { throw system("fstatat", path, entryError) }
+        let descriptorIdentity = ExtractionOwnedIdentity(device: UInt64(descriptorInfo.st_dev), inode: UInt64(descriptorInfo.st_ino))
+        let entryIdentity = ExtractionOwnedIdentity(device: UInt64(entryInfo.st_dev), inode: UInt64(entryInfo.st_ino))
+        guard descriptorInfo.st_dev == rootDevice, entryInfo.st_dev == rootDevice,
+              descriptorIdentity == entryIdentity,
+              (descriptorInfo.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+              (entryInfo.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else {
+            throw ExtractionDestinationError.cleanupIncomplete("Open file and no-follow directory entry do not prove the same owned regular file.")
+        }
+        if let expectedSize {
+            guard descriptorInfo.st_size >= 0, UInt64(descriptorInfo.st_size) == expectedSize,
+                  entryInfo.st_size >= 0, UInt64(entryInfo.st_size) == expectedSize else {
+                throw ExtractionDestinationError.system(operation: "file size validation", relativePath: path,
+                    code: EIO, message: "Synchronized file size does not equal the declared logical size.")
+            }
+        }
+        return descriptorIdentity
     }
 
     /// Reads the POSIX minimum allocation unit from the coordinated root descriptor.
@@ -601,13 +1016,26 @@ final class ExtractionDestinationSession {
             do {
                 if cancellation.isCancelled { throw ExtractionDestinationError.cancelled }
                 let fd = try Self.openRoot(coordinatedURL, operations: operations, relativePath: nil)
-                defer { operations.close(fd) }
-                var info = stat()
-                try Self.check(operations.statDescriptor(fd, &info), operation: "fstat", path: nil)
-                let observed = Identity(device: info.st_dev, inode: info.st_ino)
-                if let expected = identity, expected.device != observed.device { throw ExtractionDestinationError.mountChanged(".") }
-                guard observed == identity else { throw ExtractionDestinationError.rootReplaced }
-                value = try body(fd)
+                var operationError: Error?
+                var result: T?
+                do {
+                    var info = stat()
+                    try Self.check(operations.statDescriptor(fd, &info), operation: "fstat", path: nil)
+                    let observed = Identity(device: info.st_dev, inode: info.st_ino)
+                    if let expected = identity, expected.device != observed.device { throw ExtractionDestinationError.mountChanged(".") }
+                    guard observed == identity else { throw ExtractionDestinationError.rootReplaced }
+                    result = try body(fd)
+                } catch { operationError = error }
+                let closeResult = operations.closeChecked(fd)
+                let closeError = closeResult == 0 ? 0 : errno
+                if let operationError {
+                    if closeResult != 0 {
+                        captured = ExtractionDestinationError.system(operation: "close root after failure", relativePath: nil,
+                            code: closeError, message: "Original operation failed (\(String(describing: operationError))); root close also failed.")
+                    } else { captured = operationError }
+                } else if closeResult != 0 {
+                    captured = Self.system("close root", nil, closeError)
+                } else { value = result }
             } catch { captured = error }
         }
         if cancellation.isCancelled { throw ExtractionDestinationError.cancelled }

@@ -58,9 +58,26 @@ struct ExtractionReadyInventoryEntry: Equatable, Sendable {
 /// It contains no physical extents; only the owning session can resolve its identifiers.
 struct ExtractionReadyInventory: Equatable, Sendable {
     let sessionID: UUID
+    /// Fresh token issued by one successful validation pass; stale copies cannot authorize cursors.
+    let validationID: UUID
     let entries: [ExtractionReadyInventoryEntry]
     let totalLogicalFileBytes: UInt64
     let filesystemKind: ExtractionSourceFilesystemKind
+    private let identifiers: Set<ExtractionEntryIdentifier>
+
+    init(sessionID: UUID, validationID: UUID, entries: [ExtractionReadyInventoryEntry],
+         totalLogicalFileBytes: UInt64, filesystemKind: ExtractionSourceFilesystemKind) {
+        self.sessionID = sessionID
+        self.validationID = validationID
+        self.entries = entries
+        self.totalLogicalFileBytes = totalLogicalFileBytes
+        self.filesystemKind = filesystemKind
+        self.identifiers = Set(entries.map(\.identifier))
+    }
+
+    func contains(_ identifier: ExtractionEntryIdentifier) -> Bool {
+        identifiers.contains(identifier)
+    }
 }
 
 /// Central path, namespace, arithmetic and resource validation for a committed source view.
@@ -92,7 +109,8 @@ enum ExtractionInventoryValidator {
             retainedEstimate = next
         }
 
-        let (indexBytes, indexOverflow) = UInt64(source.entries.count).multipliedReportingOverflow(by: 16)
+        // Account for both the temporary ordering index and the retained O(1) identifier set.
+        let (indexBytes, indexOverflow) = UInt64(source.entries.count).multipliedReportingOverflow(by: 48)
         guard !indexOverflow else { throw ExtractionInventoryValidationError.arithmeticOverflow }
         try charge(indexBytes)
         var cancelledDuringSort = false
@@ -225,7 +243,7 @@ enum ExtractionInventoryValidator {
         guard totalLogicalBytes == source.totalLogicalFileBytes else {
             throw ExtractionInventoryValidationError.inconsistentSourceInventory
         }
-        return ExtractionReadyInventory(sessionID: ownerID, entries: validatedEntries, totalLogicalFileBytes: totalLogicalBytes,
+        return ExtractionReadyInventory(sessionID: ownerID, validationID: UUID(), entries: validatedEntries, totalLogicalFileBytes: totalLogicalBytes,
                                          filesystemKind: source.filesystemKind)
     }
 

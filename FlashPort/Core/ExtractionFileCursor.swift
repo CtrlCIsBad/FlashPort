@@ -37,6 +37,10 @@ final class ExtractionFileCursor {
 
     var logicalSizeBytes: UInt64? { session.cursorLogicalSize(identifier) }
     var currentLogicalOffset: UInt64? { session.cursorLogicalPosition(identifier) }
+    var sourceSessionID: UUID { session.sessionID }
+    var sourceRelativePath: ExtractionRelativePath? { session.cursorSourcePath(identifier) }
+    var sourceEntryIdentifier: ExtractionEntryIdentifier? { session.cursorSourceIdentifier(identifier) }
+    func isAuthorized(by validationID: UUID) -> Bool { session.cursorIsAuthorized(identifier, validationID: validationID) }
 
     func readNext(maximumBytes: Int? = nil,
                   cancellation: InspectionCancellationToken) throws -> ExtractionCursorChunk {

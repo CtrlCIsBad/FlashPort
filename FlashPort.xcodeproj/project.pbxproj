@@ -72,6 +72,9 @@
 		C00000000000000000000042 /* ExtractionPreflight.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000042 /* ExtractionPreflight.swift */; };
 		C00000000000000000000043 /* ExtractionDestinationSessionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000043 /* ExtractionDestinationSessionTests.swift */; };
 		C00000000000000000000044 /* ExtractionPreflightTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000044 /* ExtractionPreflightTests.swift */; };
+		C00000000000000000000045 /* ExtractionOwnershipJournal.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000045 /* ExtractionOwnershipJournal.swift */; };
+		C00000000000000000000046 /* ExtractionFileWriter.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000046 /* ExtractionFileWriter.swift */; };
+		C00000000000000000000047 /* ExtractionFileWriterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000047 /* ExtractionFileWriterTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -153,6 +156,9 @@
 		B00000000000000000000042 /* ExtractionPreflight.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExtractionPreflight.swift; sourceTree = "<group>"; };
 		B00000000000000000000043 /* ExtractionDestinationSessionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExtractionDestinationSessionTests.swift; sourceTree = "<group>"; };
 		B00000000000000000000044 /* ExtractionPreflightTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExtractionPreflightTests.swift; sourceTree = "<group>"; };
+		B00000000000000000000045 /* ExtractionOwnershipJournal.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExtractionOwnershipJournal.swift; sourceTree = "<group>"; };
+		B00000000000000000000046 /* ExtractionFileWriter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExtractionFileWriter.swift; sourceTree = "<group>"; };
+		B00000000000000000000047 /* ExtractionFileWriterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExtractionFileWriterTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -239,6 +245,8 @@
 				B00000000000000000000040 /* ExtractionInventoryValidator.swift */,
 				B00000000000000000000041 /* ExtractionDestinationSession.swift */,
 				B00000000000000000000042 /* ExtractionPreflight.swift */,
+				B00000000000000000000045 /* ExtractionOwnershipJournal.swift */,
+				B00000000000000000000046 /* ExtractionFileWriter.swift */,
 			);
 			path = Core;
 			sourceTree = "<group>";
@@ -306,6 +314,7 @@
 				B0000000000000000000003F /* ExtractionSourceSessionTests.swift */,
 				B00000000000000000000043 /* ExtractionDestinationSessionTests.swift */,
 				B00000000000000000000044 /* ExtractionPreflightTests.swift */,
+				B00000000000000000000047 /* ExtractionFileWriterTests.swift */,
 			);
 			path = FlashPortTests;
 			sourceTree = "<group>";
@@ -458,6 +467,8 @@
 				C00000000000000000000040 /* ExtractionInventoryValidator.swift in Sources */,
 				C00000000000000000000041 /* ExtractionDestinationSession.swift in Sources */,
 				C00000000000000000000042 /* ExtractionPreflight.swift in Sources */,
+				C00000000000000000000045 /* ExtractionOwnershipJournal.swift in Sources */,
+				C00000000000000000000046 /* ExtractionFileWriter.swift in Sources */,
 				C00000000000000000000019 /* ISOFilePicker.swift in Sources */,
 				C0000000000000000000001A /* ISOInspectionService.swift in Sources */,
 			);
@@ -489,6 +500,7 @@
 				C0000000000000000000003F /* ExtractionSourceSessionTests.swift in Sources */,
 				C00000000000000000000043 /* ExtractionDestinationSessionTests.swift in Sources */,
 				C00000000000000000000044 /* ExtractionPreflightTests.swift in Sources */,
+				C00000000000000000000047 /* ExtractionFileWriterTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

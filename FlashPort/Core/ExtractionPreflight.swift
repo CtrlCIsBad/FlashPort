@@ -19,6 +19,19 @@ struct ExtractionPreflightReport: Equatable, Sendable {
     let requiredAllocatedBytes: UInt64?
     let availableCapacityBytes: UInt64?
     let issues: [ExtractionPreflightIssue]
+    /// Present only for an affirmative report and binds its diagnostic probe evidence to the
+    /// destination session that was actually checked.
+    let destinationSessionID: UUID?
+
+    init(isWriteReady: Bool, inventory: ExtractionReadyInventory?, requiredAllocatedBytes: UInt64?,
+         availableCapacityBytes: UInt64?, issues: [ExtractionPreflightIssue], destinationSessionID: UUID? = nil) {
+        self.isWriteReady = isWriteReady
+        self.inventory = inventory
+        self.requiredAllocatedBytes = requiredAllocatedBytes
+        self.availableCapacityBytes = availableCapacityBytes
+        self.issues = issues
+        self.destinationSessionID = destinationSessionID
+    }
 }
 
 /// Read-only check against a complete trusted source inventory and a descriptor-based destination session.
@@ -193,7 +206,8 @@ enum ExtractionPreflight {
         }
         let ready = valid && issues.isEmpty
         return ExtractionPreflightReport(isWriteReady: ready, inventory: ready ? inventory : nil,
-            requiredAllocatedBytes: ready ? total : nil, availableCapacityBytes: available, issues: issues)
+            requiredAllocatedBytes: ready ? total : nil, availableCapacityBytes: available, issues: issues,
+            destinationSessionID: ready ? destination.sessionID : nil)
     }
 
     private static func overlaps(_ source: URL, _ destination: URL) -> Bool {
