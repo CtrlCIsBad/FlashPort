@@ -271,6 +271,7 @@
 				B0000000000000000000000D /* CoordinatedFileAccessor.swift */,
 				B00000000000000000000019 /* ISOFilePicker.swift */,
 				B0000000000000000000001A /* ISOInspectionService.swift */,
+				B00000000000000000000052 /* ProductionExtractionService.swift */,
 				B00000000000000000000033 /* DestinationVolumeInspectionService.swift */,
 			);
 			path = Services;
