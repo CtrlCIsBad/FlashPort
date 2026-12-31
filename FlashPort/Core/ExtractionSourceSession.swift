@@ -118,6 +118,7 @@ final class ExtractionSourceSession {
     private var hasEnumerated = false
     private var committedInventory: ExtractionSourceInventory?
     private var validatedInventoryID: UUID?
+    private var validatedInventorySnapshot: ExtractionReadyInventory?
     private var committedSelection: ISO9660FilesystemViewSelection?
     private enum TrustedFile {
         case iso9660(ISO9660FilesystemEntry)
@@ -452,6 +453,7 @@ final class ExtractionSourceSession {
                 return .failure(.incomplete, "The source length changed during extraction inventory validation.")
             }
             validatedInventoryID = validated.validationID
+            validatedInventorySnapshot = validated
             return .success(validated, selection: committedSelection)
         } catch let error as ExtractionInventoryValidationError {
             return .failure(error.status, error.message)
@@ -535,6 +537,44 @@ final class ExtractionSourceSession {
         return ExtractionFileCursor(session: self, identifier: cursorIdentifier)
     }
 
+    /// Checks the complete immutable inventory authorization once at operation start. Equality
+    /// is intentionally performed here, not once per file; subsequent cursor checks use the
+    /// session-owned validation token and identifier table.
+    func authorizes(_ inventory: ExtractionReadyInventory) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard state == .active, inventory.sessionID == sessionID,
+              validatedInventoryID == inventory.validationID,
+              let validatedInventorySnapshot else { return false }
+        return validatedInventorySnapshot == inventory
+    }
+
+    func isValidationCurrent(_ validationID: UUID) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return state == .active && validatedInventoryID == validationID
+    }
+
+    /// Rechecks the length exposed by the already-open source reader while validating the same
+    /// successful inventory token. A mismatch permanently invalidates the session; transferred
+    /// reader ownership is closed only after releasing the session lock.
+    func validateCurrentInventory(_ inventory: ExtractionReadyInventory) throws {
+        lock.lock()
+        var closeReaderAfterUnlock = false
+        defer {
+            lock.unlock()
+            if closeReaderAfterUnlock { reader.close() }
+        }
+        guard state == .active, inventory.sessionID == sessionID,
+              validatedInventoryID == inventory.validationID,
+              validatedInventorySnapshot != nil else {
+            throw ExtractionSourceSessionError.invalidated
+        }
+        do {
+            try requireCurrentReaderLengthLocked(closeAfterUnlock: &closeReaderAfterUnlock)
+        } catch {
+            throw ExtractionSourceSessionError.sourceIdentityChanged
+        }
+    }
+
     func cursorSourcePath(_ identifier: ExtractionCursorIdentifier) -> ExtractionRelativePath? {
         lock.lock(); defer { lock.unlock() }
         guard state == .active, let cursor = cursorStates[identifier.value],
@@ -604,6 +644,7 @@ final class ExtractionSourceSession {
         cursorStates.removeAll(keepingCapacity: false)
         committedInventory = nil
         validatedInventoryID = nil
+        validatedInventorySnapshot = nil
         if ownership == .session && !didCloseReader {
             didCloseReader = true
             return true

@@ -35,24 +35,28 @@ final class ExtractionFileWriter {
 
     func writeFile(at path: ExtractionRelativePath, from cursor: ExtractionFileCursor,
                    preflight: ExtractionPreflightReport,
-                   cancellation: InspectionCancellationToken) throws -> ExtractionWrittenFile {
+                   cancellation: InspectionCancellationToken,
+                   onBytesWritten: ((UInt64) -> Void)? = nil,
+                   onCleanup: ((Bool) -> Void)? = nil) throws -> ExtractionWrittenFile {
         guard journal.destinationSessionID == destination.sessionID else {
             throw ExtractionFileWriterError.failed(code: .destinationUnavailable, path: path,
                 message: "Ownership journal does not belong to this active destination session.", cleanup: .notAttempted)
         }
         guard path.depth > 0, path.depth <= limits.maximumPathDepth,
               path.utf8Length <= limits.maximumPathLength else {
-            return try fail(.resourceLimitExceeded, path, "Destination path exceeds configured limits.", cancellation: cancellation)
+            return try fail(.resourceLimitExceeded, path, "Destination path exceeds configured limits.",
+                            cancellation: cancellation, onCleanup: onCleanup)
         }
         guard preflight.isWriteReady, preflight.destinationSessionID == destination.sessionID,
               let validatedInventory = preflight.inventory,
               preflight.requiredAllocatedBytes != nil else {
             return try fail(.invalidSource, path,
                 "A successful preflight bound to this destination session is required before writing.",
-                cancellation: cancellation)
+                cancellation: cancellation, onCleanup: onCleanup)
         }
         guard let expected = cursor.logicalSizeBytes else {
-            return try fail(.sourceRead, path, "Source cursor is no longer available.", cancellation: cancellation)
+            return try fail(.sourceRead, path, "Source cursor is no longer available.",
+                            cancellation: cancellation, onCleanup: onCleanup)
         }
         guard let sourceIdentifier = cursor.sourceEntryIdentifier,
               cursor.sourceSessionID == validatedInventory.sessionID,
@@ -61,17 +65,20 @@ final class ExtractionFileWriter {
               cursor.sourceRelativePath == path else {
             return try fail(.invalidSource, path,
                 "Cursor, validated inventory, and destination path are not from the same successful source validation.",
-                cancellation: cancellation)
+                cancellation: cancellation, onCleanup: onCleanup)
         }
         do {
             return try destination.writeSequentialFile(at: path, expectedByteCount: expected,
                 journal: journal, maximumChunkBytes: min(limits.maximumSourceChunkBytes, 64 * 1024),
                 maximumPathDepth: limits.maximumPathDepth, maximumPathLength: limits.maximumPathLength,
-                cancellation: cancellation) {
+                cancellation: cancellation, onBytesWritten: onBytesWritten) {
                     try cursor.readNext(maximumBytes: min(limits.maximumSourceChunkBytes, 64 * 1024),
                                         cancellation: cancellation)
                 }
         } catch {
+            let isCancellation = (error as? ExtractionDestinationError) == .cancelled ||
+                (error as? ExtractionCursorError) == .cancelled || cancellation.isCancelled
+            onCleanup?(isCancellation)
             let cleanup = destination.cleanupOwnedEntries(using: journal)
             let code: ExtractionFailureCode
             if (error as? ExtractionDestinationError) == .cancelled || (error as? ExtractionCursorError) == .cancelled {
@@ -116,7 +123,9 @@ final class ExtractionFileWriter {
     }
 
     private func fail(_ code: ExtractionFailureCode, _ path: ExtractionRelativePath, _ message: String,
-                      cancellation: InspectionCancellationToken) throws -> ExtractionWrittenFile {
+                      cancellation: InspectionCancellationToken,
+                      onCleanup: ((Bool) -> Void)?) throws -> ExtractionWrittenFile {
+        onCleanup?(cancellation.isCancelled)
         let cleanup = destination.cleanupOwnedEntries(using: journal)
         if cleanup.isIncomplete {
             throw ExtractionFileWriterError.cleanupIncomplete(cancellationRequested: cancellation.isCancelled,

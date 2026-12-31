@@ -301,6 +301,12 @@ final class ExtractionModelsTests: XCTestCase {
         let failed = try ExtractionResult(outcome: .failed, bytesWritten: 0, filesCompleted: 0,
             verification: .notStarted, cleanup: .notAttempted, failure: failure)
         XCTAssertEqual(failed.failure?.code, .sourceRead)
+        let failedWhileCancellationRequested = try ExtractionResult(outcome: .failed,
+            bytesWritten: 0, filesCompleted: 0, verification: .notStarted,
+            cleanup: .completed(removedPartialFileCount: 0), failure: failure,
+            cancellationRequested: true)
+        XCTAssertEqual(failedWhileCancellationRequested.failure?.code, .sourceRead)
+        XCTAssertTrue(failedWhileCancellationRequested.cancellationRequested)
 
         let cleanup = ExtractionCleanupOutcome.incomplete(removedPartialFileCount: 2,
             remainingPartialFileCount: nil, message: "Some files may remain")

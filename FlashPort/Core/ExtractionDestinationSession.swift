@@ -300,6 +300,7 @@ final class ExtractionDestinationSession {
                              journal: ExtractionOwnershipJournal, maximumChunkBytes: Int,
                              maximumPathDepth: Int, maximumPathLength: Int,
                              cancellation: InspectionCancellationToken,
+                             onBytesWritten: ((UInt64) -> Void)? = nil,
                              nextChunk: () throws -> ExtractionCursorChunk) throws -> ExtractionWrittenFile {
         guard journal.destinationSessionID == sessionID else { throw ExtractionDestinationError.invalidated }
         guard maximumChunkBytes > 0, maximumChunkBytes <= 64 * 1024 else {
@@ -364,7 +365,9 @@ final class ExtractionDestinationSession {
                         offset += result
                         // Keep the journal's partial byte count current even if the next
                         // write call fails before the source chunk has been fully consumed.
-                        try journal.updateBytesWritten(recordID, bytesWritten: written + UInt64(offset))
+                        let partialWritten = written + UInt64(offset)
+                        try journal.updateBytesWritten(recordID, bytesWritten: partialWritten)
+                        onBytesWritten?(partialWritten)
                     }
                     if !chunk.data.isEmpty { hasher.update(data: chunk.data) }
                     written = nextWritten
@@ -416,6 +419,73 @@ final class ExtractionDestinationSession {
                     }
                 }
                 throw error
+            }
+        }
+    }
+
+    /// Exclusively creates and journals one inventory directory. Existing directories are never
+    /// adopted; parent directories must already be journaled by this extraction operation.
+    func createOwnedDirectory(at path: ExtractionRelativePath, journal: ExtractionOwnershipJournal,
+                              maximumPathDepth: Int, maximumPathLength: Int,
+                              cancellation: InspectionCancellationToken) throws {
+        guard journal.destinationSessionID == sessionID else { throw ExtractionDestinationError.invalidated }
+        guard !path.components.isEmpty, path.depth <= maximumPathDepth, path.utf8Length <= maximumPathLength,
+              path.components.allSatisfy(Self.isSafeComponent) else {
+            throw ExtractionDestinationError.unsafePath(path.value)
+        }
+        try withRoot(mode: .write, cancellation: cancellation) { root in
+            if cancellation.isCancelled { throw ExtractionDestinationError.cancelled }
+            var rootInfo = stat()
+            try Self.check(operations.statDescriptor(root, &rootInfo), operation: "fstat", path: nil)
+            let parentResult = try openOrCreateOwnedParent(path.components, root: root, rootDevice: rootInfo.st_dev,
+                journal: journal, cancellation: cancellation)
+            let parent = parentResult.descriptor
+            var ownsParent = parentResult.ownsDescriptor
+            defer { if ownsParent { operations.close(parent) } }
+            let leaf = path.components[path.components.count - 1]
+            guard Self.isSafeComponent(leaf), journal.record(at: path) == nil else {
+                throw ExtractionDestinationError.occupied(path.value)
+            }
+            let recordID = try journal.reserve(path: path, kind: .directory)
+            let createResult = operations.createDirectory(leaf, relativeTo: parent)
+            let createError = createResult == 0 ? 0 : errno
+            guard createResult == 0 else {
+                if createError == EINTR { try journal.markUncertain(recordID) }
+                else { try journal.markNotCreated(recordID) }
+                throw Self.system("mkdirat", path.value, createError)
+            }
+            try journal.markCreated(recordID)
+            var entryInfo = stat()
+            let statResult = operations.statEntry(leaf, relativeTo: parent, &entryInfo)
+            let statError = statResult == 0 ? 0 : errno
+            guard statResult == 0, entryInfo.st_dev == rootInfo.st_dev,
+                  (entryInfo.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR) else {
+                try? journal.markUncertain(recordID)
+                throw statResult == 0 ? ExtractionDestinationError.mountChanged(path.value)
+                    : Self.system("fstatat created directory", path.value, statError)
+            }
+            let identity = ExtractionOwnedIdentity(device: UInt64(entryInfo.st_dev), inode: UInt64(entryInfo.st_ino))
+            try journal.markProvisional(recordID, identity: identity)
+
+            let opened = try Self.openDirectory(leaf, relativeTo: parent, operations: operations, path: path.value)
+            var openedInfo = stat()
+            let openedResult = operations.statDescriptor(opened, &openedInfo)
+            let openedError = openedResult == 0 ? 0 : errno
+            guard openedResult == 0, openedInfo.st_dev == entryInfo.st_dev, openedInfo.st_ino == entryInfo.st_ino,
+                  (openedInfo.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR) else {
+                operations.close(opened)
+                try? journal.markUncertain(recordID)
+                throw openedResult == 0 ? ExtractionDestinationError.rootReplaced
+                    : Self.system("fstat opened created directory", path.value, openedError)
+            }
+            let closeResult = operations.closeChecked(opened)
+            let closeError = closeResult == 0 ? 0 : errno
+            guard closeResult == 0 else { throw Self.system("close created directory", path.value, closeError) }
+            if ownsParent {
+                let parentCloseResult = operations.closeChecked(parent)
+                let parentCloseError = parentCloseResult == 0 ? 0 : errno
+                ownsParent = false
+                guard parentCloseResult == 0 else { throw Self.system("close directory parent", path.value, parentCloseError) }
             }
         }
     }

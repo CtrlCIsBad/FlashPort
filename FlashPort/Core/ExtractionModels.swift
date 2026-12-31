@@ -172,6 +172,7 @@ struct ExtractionProgressSnapshot: Equatable, Sendable {
     let processedFiles: UInt64
     let totalFiles: UInt64?
     let currentRelativePath: ExtractionRelativePath?
+    let elapsedSeconds: TimeInterval
     let measuredBytesPerSecond: Double?
     let estimatedSecondsRemaining: Double?
 
@@ -187,7 +188,8 @@ struct ExtractionProgressSnapshot: Equatable, Sendable {
 
     init(stage: ExtractionOperationStage, processedBytes: UInt64 = 0, totalBytes: UInt64? = nil,
          processedFiles: UInt64 = 0, totalFiles: UInt64? = nil,
-         currentRelativePath: ExtractionRelativePath? = nil, measuredBytesPerSecond: Double? = nil) throws {
+         currentRelativePath: ExtractionRelativePath? = nil, elapsedSeconds: TimeInterval = 0,
+         measuredBytesPerSecond: Double? = nil) throws {
         guard totalBytes.map({ processedBytes <= $0 }) ?? true,
               totalFiles.map({ processedFiles <= $0 }) ?? true else {
             throw ExtractionModelError.progressExceedsTotal
@@ -198,6 +200,7 @@ struct ExtractionProgressSnapshot: Equatable, Sendable {
         self.processedFiles = processedFiles
         self.totalFiles = totalFiles
         self.currentRelativePath = currentRelativePath
+        self.elapsedSeconds = elapsedSeconds.isFinite && elapsedSeconds >= 0 ? elapsedSeconds : 0
         let usableRate = measuredBytesPerSecond.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
         self.measuredBytesPerSecond = usableRate
         if let totalBytes, let usableRate, usableRate > 0 {
@@ -302,7 +305,9 @@ struct ExtractionResult: Equatable, Sendable {
         case .cancelled:
             valid = failure == nil && cancellationRequested && !cleanup.isIncomplete
         case .failed:
-            valid = failure != nil && !cancellationRequested && !cleanup.isIncomplete
+            // Preserve a concurrent cancellation request alongside the original failure when
+            // failure occurred first and cleanup completed safely.
+            valid = failure != nil && !cleanup.isIncomplete
         case .incompleteCleanup:
             valid = cleanup.isIncomplete
                 && (failure != nil || cancellationRequested)

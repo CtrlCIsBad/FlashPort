@@ -75,6 +75,8 @@
 		C00000000000000000000045 /* ExtractionOwnershipJournal.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000045 /* ExtractionOwnershipJournal.swift */; };
 		C00000000000000000000046 /* ExtractionFileWriter.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000046 /* ExtractionFileWriter.swift */; };
 		C00000000000000000000047 /* ExtractionFileWriterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000047 /* ExtractionFileWriterTests.swift */; };
+		C00000000000000000000048 /* StreamingExtractionEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000048 /* StreamingExtractionEngine.swift */; };
+		C00000000000000000000049 /* StreamingExtractionEngineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000049 /* StreamingExtractionEngineTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -159,6 +161,8 @@
 		B00000000000000000000045 /* ExtractionOwnershipJournal.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExtractionOwnershipJournal.swift; sourceTree = "<group>"; };
 		B00000000000000000000046 /* ExtractionFileWriter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExtractionFileWriter.swift; sourceTree = "<group>"; };
 		B00000000000000000000047 /* ExtractionFileWriterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExtractionFileWriterTests.swift; sourceTree = "<group>"; };
+		B00000000000000000000048 /* StreamingExtractionEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamingExtractionEngine.swift; sourceTree = "<group>"; };
+		B00000000000000000000049 /* StreamingExtractionEngineTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamingExtractionEngineTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -247,6 +251,7 @@
 				B00000000000000000000042 /* ExtractionPreflight.swift */,
 				B00000000000000000000045 /* ExtractionOwnershipJournal.swift */,
 				B00000000000000000000046 /* ExtractionFileWriter.swift */,
+				B00000000000000000000048 /* StreamingExtractionEngine.swift */,
 			);
 			path = Core;
 			sourceTree = "<group>";
@@ -315,6 +320,7 @@
 				B00000000000000000000043 /* ExtractionDestinationSessionTests.swift */,
 				B00000000000000000000044 /* ExtractionPreflightTests.swift */,
 				B00000000000000000000047 /* ExtractionFileWriterTests.swift */,
+				B00000000000000000000049 /* StreamingExtractionEngineTests.swift */,
 			);
 			path = FlashPortTests;
 			sourceTree = "<group>";
@@ -469,6 +475,7 @@
 				C00000000000000000000042 /* ExtractionPreflight.swift in Sources */,
 				C00000000000000000000045 /* ExtractionOwnershipJournal.swift in Sources */,
 				C00000000000000000000046 /* ExtractionFileWriter.swift in Sources */,
+				C00000000000000000000048 /* StreamingExtractionEngine.swift in Sources */,
 				C00000000000000000000019 /* ISOFilePicker.swift in Sources */,
 				C0000000000000000000001A /* ISOInspectionService.swift in Sources */,
 			);
@@ -501,6 +508,7 @@
 				C00000000000000000000043 /* ExtractionDestinationSessionTests.swift in Sources */,
 				C00000000000000000000044 /* ExtractionPreflightTests.swift in Sources */,
 				C00000000000000000000047 /* ExtractionFileWriterTests.swift in Sources */,
+				C00000000000000000000049 /* StreamingExtractionEngineTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
