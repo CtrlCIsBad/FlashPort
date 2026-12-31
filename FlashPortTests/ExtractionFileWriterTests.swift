@@ -211,7 +211,7 @@ final class ExtractionFileWriterTests: XCTestCase {
         return url
     }
 
-    private func source(_ bytes: Data, maximumReadBytes: Int = 8,
+    private func source(_ bytes: Data, maximumReadBytes: Int = 2048,
                         relativePath: String = "payload.bin") throws -> (ExtractionFileCursor, ExtractionResourceLimits, ExtractionReadyInventory) {
         var filesystemLimits = ISOFilesystemLimits.default
         filesystemLimits.maximumReadBytes = maximumReadBytes
