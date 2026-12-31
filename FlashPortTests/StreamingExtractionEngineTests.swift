@@ -396,7 +396,7 @@ final class StreamingExtractionEngineTests: XCTestCase {
         let (writeSource, writeInventory, _) = try makeSource(files: [FileFixture(path: "alpha.bin", data: payload)])
         let secondRoot = try temporaryDirectory(); defer { try? FileManager.default.removeItem(at: secondRoot) }
         let operations = Operations(failAfterPartialWrite: true)
-        let writeDestination = try destination(at: secondRoot, operations: operations)
+        let writeDestination = try self.destination(at: secondRoot, operations: operations)
         let writeResult = try engine(source: writeSource, inventory: writeInventory,
             destination: writeDestination).run()
         XCTAssertEqual(writeResult.outcome, .failed)
