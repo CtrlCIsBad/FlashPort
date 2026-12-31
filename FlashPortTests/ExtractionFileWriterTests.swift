@@ -292,8 +292,8 @@ final class ExtractionFileWriterTests: XCTestCase {
     private func put32BE(_ value: UInt32, _ data: inout Data, _ offset: Int) { for index in 0..<4 { data[offset + index] = UInt8((value >> (8 * (3 - index))) & 0xff) } }
 
     func testWritesMultipleBoundedChunksWithIncrementalSHA256AndOwnedCleanup() throws {
-        let content = Data("twenty three byte payload".utf8)
-        let (cursor, limits, inventory) = try source(content, maximumReadBytes: 5, relativePath: "nested/deep/payload.bin")
+        let content = Data((0..<5000).map { UInt8($0 % 256) })
+        let (cursor, limits, inventory) = try source(content, maximumReadBytes: 2048, relativePath: "nested/deep/payload.bin")
         let root = try temporaryDirectory(); defer { try? FileManager.default.removeItem(at: root) }
         let operations = Operations(writeMode: .partial)
         let session = try ExtractionDestinationSession(destination: SelectedDestination(url: root, displayName: "test"),
