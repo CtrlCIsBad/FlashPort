@@ -80,6 +80,20 @@ final class FlashPortViewModelTests: XCTestCase {
         }
     }
 
+    private final class ISOStageCallbackBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var callback: (@Sendable (ISOInspectionStage) -> Void)?
+
+        func set(_ callback: @escaping @Sendable (ISOInspectionStage) -> Void) {
+            lock.lock(); self.callback = callback; lock.unlock()
+        }
+
+        func send(_ stage: ISOInspectionStage) {
+            lock.lock(); let current = callback; lock.unlock()
+            current?(stage)
+        }
+    }
+
     private final class DestinationInspectorStub: DestinationVolumeInspecting, @unchecked Sendable {
         typealias Handler = @Sendable (SelectedDestination, InspectionCancellationToken) throws -> DestinationVolumeMetadata
         private let lock = NSLock()
@@ -104,11 +118,49 @@ final class FlashPortViewModelTests: XCTestCase {
         typealias Handler = @Sendable (ISOCompatibilitySourceAnalysis, DestinationVolumeMetadata,
                                         InspectionCancellationToken) -> CompatibilityPlanPair
         private let handler: Handler
+        private let lock = NSLock()
+        private var calls = 0
         init(handler: @escaping Handler) { self.handler = handler }
+        var callCount: Int { lock.lock(); defer { lock.unlock() }; return calls }
         func calculate(source: ISOCompatibilitySourceAnalysis, destination: DestinationVolumeMetadata,
                        cancellation: InspectionCancellationToken) -> CompatibilityPlanPair {
-            handler(source, destination, cancellation)
+            lock.lock(); calls += 1; lock.unlock()
+            return handler(source, destination, cancellation)
         }
+    }
+
+    private final class ExtractionServiceStub: ProductionExtracting, @unchecked Sendable {
+        typealias Handler = @Sendable (ISOSelectedFileMetadata, SelectedDestination, String,
+            InspectionCancellationToken, (@Sendable (ExtractionProgressSnapshot) -> Void)?) -> ProductionExtractionReport
+        private let lock = NSLock()
+        private let handler: Handler
+        private var calls = 0
+        private var ranOffMain = false
+        private var digest: String?
+        private var cancelCalls = 0
+        init(handler: @escaping Handler) { self.handler = handler }
+        func extract(source: ISOSelectedFileMetadata, destination: SelectedDestination,
+                     expectedInspectionSHA256: String, cancellation: InspectionCancellationToken,
+                     onProgress: (@Sendable (ExtractionProgressSnapshot) -> Void)?) -> ProductionExtractionReport {
+            lock.lock()
+            calls += 1
+            ranOffMain = !Thread.isMainThread
+            digest = expectedInspectionSHA256
+            lock.unlock()
+            return handler(source, destination, expectedInspectionSHA256, cancellation, onProgress)
+        }
+        func cancelActiveOperation() { lock.lock(); cancelCalls += 1; lock.unlock() }
+        var callCount: Int { lock.lock(); defer { lock.unlock() }; return calls }
+        var didRunOffMain: Bool { lock.lock(); defer { lock.unlock() }; return ranOffMain }
+        var lastDigest: String? { lock.lock(); defer { lock.unlock() }; return digest }
+        var cancellationCallCount: Int { lock.lock(); defer { lock.unlock() }; return cancelCalls }
+    }
+
+    private final class ProgressCallbackBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: (@Sendable (ExtractionProgressSnapshot) -> Void)?
+        func set(_ callback: (@Sendable (ExtractionProgressSnapshot) -> Void)?) { lock.lock(); value = callback; lock.unlock() }
+        func send(_ snapshot: ExtractionProgressSnapshot) { lock.lock(); let callback = value; lock.unlock(); callback?(snapshot) }
     }
 
     private final class LockedCallCounter: @unchecked Sendable {
@@ -134,6 +186,17 @@ final class FlashPortViewModelTests: XCTestCase {
         func writeNewFile(_ data: Data, to fileURL: URL) throws { XCTFail("Test selection must not write.") }
         func readFile(at fileURL: URL) throws -> Data { XCTFail("Test selection must not read."); return Data() }
         func deleteFile(at fileURL: URL) throws { XCTFail("Test selection must not delete.") }
+    }
+
+    private struct RejectingDestinationAccessor: CoordinatedFileAccessing {
+        func verifyDirectoryAccessible(_ directoryURL: URL) throws {
+            throw NSError(domain: "DestinationValidation", code: 13,
+                          userInfo: [NSLocalizedDescriptionKey: "injected destination validation failure"])
+        }
+        func fileExists(at fileURL: URL) -> Bool { false }
+        func writeNewFile(_ data: Data, to fileURL: URL) throws { throw NSError(domain: "unused", code: 1) }
+        func readFile(at fileURL: URL) throws -> Data { throw NSError(domain: "unused", code: 1) }
+        func deleteFile(at fileURL: URL) throws { throw NSError(domain: "unused", code: 1) }
     }
 
     nonisolated private static func destinationMetadata(label: String? = "TEST") -> DestinationVolumeMetadata {
@@ -188,6 +251,21 @@ final class FlashPortViewModelTests: XCTestCase {
                 successfulBootGuaranteed: false, secureBootTrustValidated: false),
             gentoo: GentooCompatibilityPlan(outcome: .unverified, proposals: [], findings: [finding],
                 requiredActions: [], isComplete: false, successfulBootGuaranteed: false))
+    }
+
+    nonisolated private static func extractionReport(_ outcome: ExtractionTerminalOutcome,
+                                  bytes: UInt64 = 0, files: UInt64 = 0,
+                                  cleanup: ExtractionCleanupOutcome = .notRequired,
+                                  cancelled: Bool = false) -> ProductionExtractionReport {
+        let failure: ExtractionFailure? = outcome == .failed || outcome == .incompleteCleanup
+            ? ExtractionFailure(code: .destinationWrite, message: "injected extraction result") : nil
+        let verification: ExtractionVerificationOutcome = outcome == .succeeded
+            ? .passed(ExtractionVerificationEvidence()) : .notStarted
+        let result = try! ExtractionResult(outcome: outcome, bytesWritten: bytes, filesCompleted: files,
+            verification: verification, cleanup: cleanup, failure: failure,
+            cancellationRequested: cancelled)
+        return ProductionExtractionReport(operationID: UUID(), outcome: outcome, result: result,
+            preflight: nil, message: failure?.message)
     }
 
     nonisolated private static func makeRunner() -> StorageRoundTripRunner {
@@ -274,8 +352,11 @@ final class FlashPortViewModelTests: XCTestCase {
         let stub = StubISOInspector()
         let inspectionStarted = expectation(description: "Inspection started")
         let allowInspectionToExit = DispatchSemaphore(value: 0)
+        defer { allowInspectionToExit.signal() }
+        let progressCallback = ISOStageCallbackBox()
 
         stub.onInspect = { metadata, token, onStageChange in
+            progressCallback.set(onStageChange)
             onStageChange(.inspecting(bytesRead: 1024, totalBytes: 40_960))
             inspectionStarted.fulfill()
             allowInspectionToExit.wait()
@@ -299,12 +380,55 @@ final class FlashPortViewModelTests: XCTestCase {
         viewModel.cancelISOInspection()
         XCTAssertEqual(viewModel.isoStage, .cancelled)
         XCTAssertNil(viewModel.isoReport?.sha256Hex)
+        progressCallback.send(.inspecting(bytesRead: 20_000, totalBytes: 40_960))
+        try await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(viewModel.isoStage, .cancelled,
+                       "A queued progress callback after cancellation must not restore an inspecting stage.")
 
         allowInspectionToExit.signal()
         try await Task.sleep(nanoseconds: 100_000_000)
 
         XCTAssertEqual(viewModel.isoStage, .cancelled)
         XCTAssertNil(viewModel.isoReport?.sha256Hex)
+    }
+
+    func testCancelledISOProgressCallbackIsIgnoredDuringRetry() async throws {
+        let stub = StubISOInspector()
+        let callCounter = LockedCallCounter()
+        let retryStarted = expectation(description: "Retry inspection started")
+        let allowRetryToExit = DispatchSemaphore(value: 0)
+        defer { allowRetryToExit.signal() }
+        let progressCallback = ISOStageCallbackBox()
+        stub.onInspect = { metadata, token, onStageChange in
+            let call = callCounter.next()
+            progressCallback.set(onStageChange)
+            if call == 2 {
+                retryStarted.fulfill()
+                allowRetryToExit.wait()
+            }
+            return ISOInspectionReport(filename: metadata.filename, providerLabel: nil,
+                expectedByteCount: metadata.exactByteCount,
+                bytesRead: token.isCancelled ? 0 : metadata.exactByteCount ?? 0,
+                sha256Hex: token.isCancelled ? nil : String(repeating: "e", count: 64),
+                structuralReport: nil, outcome: token.isCancelled ? .cancelled : .completed,
+                errorDescription: token.isCancelled ? FlashPortError.inspectionCancelled.localizedDescription : nil,
+                warnings: [])
+        }
+        let viewModel = FlashPortViewModel(isoInspector: stub)
+        viewModel.handlePickedISO(URL(fileURLWithPath: "/tmp/retry-progress.iso"))
+        try await waitUntil { viewModel.isoStage == .complete && !viewModel.isOperationActive }
+        viewModel.retryISOInspection()
+        await fulfillment(of: [retryStarted], timeout: 2)
+
+        viewModel.cancelISOInspection()
+        progressCallback.send(.inspecting(bytesRead: 30_000, totalBytes: 40_960))
+        try await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(viewModel.isoStage, .cancelled,
+                       "Retry progress delivered after cancellation must be ignored.")
+
+        allowRetryToExit.signal()
+        try await waitUntil { !viewModel.isOperationActive }
+        XCTAssertEqual(viewModel.isoStage, .cancelled)
     }
 
     func testSourceAnalysisIsAvailableWithoutDestinationAndUnknownOSStaysGeneric() async throws {
@@ -415,11 +539,17 @@ final class FlashPortViewModelTests: XCTestCase {
 
         viewModel.destinationLabelInput = "USER-LABEL"
         viewModel.confirmDestinationLabelInput()
-        try await waitUntil { viewModel.compatibilityPlan?.findings.first?.id == "new-label-plan" && !viewModel.compatibilityPlanning }
+        XCTAssertTrue(viewModel.compatibilityPlanning)
+        XCTAssertTrue(viewModel.isCompatibilityWorkerActive,
+                      "Replacement planning must wait for the current planner worker to return.")
+        XCTAssertEqual(planner.callCount, 1)
+        XCTAssertNil(viewModel.compatibilityPlan)
         releaseSlow.signal()
+        try await waitUntil { viewModel.compatibilityPlan?.findings.first?.id == "new-label-plan" && !viewModel.compatibilityPlanning }
         try await Task.sleep(nanoseconds: 50_000_000)
 
         XCTAssertEqual(viewModel.compatibilityPlan?.findings.first?.id, "new-label-plan")
+        XCTAssertEqual(planner.callCount, 2)
         XCTAssertFalse(viewModel.compatibilityPlanning)
     }
 
@@ -439,12 +569,15 @@ final class FlashPortViewModelTests: XCTestCase {
         viewModel.handlePickedFolder(URL(fileURLWithPath: "/tmp/slow", isDirectory: true))
         await fulfillment(of: [firstStarted], timeout: 2)
         viewModel.handlePickedFolder(URL(fileURLWithPath: "/tmp/fast", isDirectory: true))
-        try await waitUntil { viewModel.destinationMetadata?.verifiedBootVisibleLabel == "FAST" }
+        XCTAssertTrue(viewModel.isOperationActive)
+        XCTAssertEqual(destinationInspector.callCount, 1, "The newer metadata read waits for the actual prior worker to return.")
         releaseFirst.signal()
+        try await waitUntil { viewModel.destinationMetadata?.verifiedBootVisibleLabel == "FAST" }
         try await Task.sleep(nanoseconds: 50_000_000)
 
         XCTAssertEqual(viewModel.selectedDestination?.displayName, "fast")
         XCTAssertEqual(viewModel.destinationMetadata?.verifiedBootVisibleLabel, "FAST")
+        XCTAssertEqual(destinationInspector.callCount, 2)
     }
 
     func testDestinationInspectionFailureCanBeRetried() async throws {
@@ -457,10 +590,31 @@ final class FlashPortViewModelTests: XCTestCase {
         let viewModel = FlashPortViewModel(runner: Self.makeRunner(), destinationInspector: destinationInspector)
         viewModel.handlePickedFolder(URL(fileURLWithPath: "/tmp/retry", isDirectory: true))
         try await waitUntil { viewModel.destinationMetadataError != nil }
+        XCTAssertEqual(viewModel.selectedDestination?.url.path, "/tmp/retry",
+                       "A metadata-only failure must preserve the validated destination.")
         XCTAssertNil(viewModel.destinationMetadata)
+        XCTAssertNil(viewModel.destinationSelectionError)
         viewModel.retryDestinationMetadataInspection()
         try await waitUntil { viewModel.destinationMetadata?.verifiedBootVisibleLabel == "RETRY" }
+        XCTAssertNil(viewModel.destinationMetadataError)
         XCTAssertEqual(destinationInspector.callCount, 2)
+    }
+
+    func testDestinationValidationFailureIsSeparateFromMetadataFailure() async throws {
+        let destinationInspector = DestinationInspectorStub { _, _ in
+            Self.destinationMetadata(label: "SHOULD-NOT-BE-READ")
+        }
+        let runner = StorageRoundTripRunner(securityAccess: TestSecurity(),
+                                            fileAccessor: RejectingDestinationAccessor())
+        let viewModel = FlashPortViewModel(runner: runner, destinationInspector: destinationInspector)
+        viewModel.handlePickedFolder(URL(fileURLWithPath: "/tmp/rejected", isDirectory: true))
+        try await waitUntil { viewModel.destinationSelectionError != nil && !viewModel.isOperationActive }
+
+        XCTAssertNil(viewModel.selectedDestination)
+        XCTAssertNil(viewModel.destinationMetadata)
+        XCTAssertNil(viewModel.destinationMetadataError)
+        XCTAssertTrue(viewModel.destinationSelectionError?.contains("injected destination validation failure") == true)
+        XCTAssertEqual(destinationInspector.callCount, 0)
     }
 
     func testUserConfirmedLabelKeepsUnverifiedProvenanceAndAmbiguousEFIIsActionable() async throws {
@@ -494,5 +648,202 @@ final class FlashPortViewModelTests: XCTestCase {
         XCTAssertEqual(viewModel.destinationMetadata?.userConfirmedBootVisibleLabel, "USER-ASSERTED")
         XCTAssertTrue(viewModel.compatibilityPlan?.findings.contains { $0.message.contains("not been independently verified") } == true)
         XCTAssertTrue(viewModel.compatibilityPlan?.requiredActions.contains { $0.kind == .verifyDestinationLabel } == true)
+    }
+
+    func testExtractionRequiresFreshConfirmationAndAllPrerequisites() async throws {
+        let service = ExtractionServiceStub { _, _, _, _, _ in Self.extractionReport(.succeeded) }
+        let empty = FlashPortViewModel(runner: Self.makeRunner(), extractionService: service)
+        empty.requestExtractionConfirmation()
+        empty.confirmExtraction()
+        XCTAssertFalse(empty.isShowingExtractionConfirmation)
+        XCTAssertEqual(service.callCount, 0)
+
+        let ready = try await makeExtractionViewModel(service: service)
+        ready.confirmExtraction()
+        XCTAssertEqual(service.callCount, 0, "Calling confirm without a visible, current confirmation must not start the service.")
+        ready.requestExtractionConfirmation()
+        XCTAssertTrue(ready.isShowingExtractionConfirmation)
+        ready.cancelExtractionConfirmation()
+        ready.confirmExtraction()
+        XCTAssertEqual(service.callCount, 0)
+        ready.requestExtractionConfirmation()
+        ready.confirmExtraction()
+        try await waitUntil { ready.extractionReport != nil && !ready.isOperationActive }
+        XCTAssertEqual(service.callCount, 1)
+        XCTAssertEqual(service.lastDigest, String(repeating: "a", count: 64))
+        XCTAssertTrue(service.didRunOffMain)
+        ready.handlePickedFolder(URL(fileURLWithPath: "/tmp/m3-target-after", isDirectory: true))
+        XCTAssertNil(ready.extractionReport)
+        XCTAssertNil(ready.extractionProgress)
+        XCTAssertEqual(ready.extractionStage, .idle)
+    }
+
+    private func makeExtractionViewModel(service: ProductionExtracting) async throws -> FlashPortViewModel {
+        let iso = StubISOInspector()
+        iso.onInspect = { metadata, _, _ in Self.completedReport(metadata, source: Self.sourceAnalysis()) }
+        let planner = CompatibilityPlannerStub { _, _, _ in Self.markedPlanPair("ready-plan") }
+        let viewModel = FlashPortViewModel(runner: Self.makeRunner(), isoInspector: iso,
+            destinationInspector: DestinationInspectorStub { _, _ in Self.destinationMetadata() },
+            compatibilityPlanner: planner, extractionService: service)
+        viewModel.handlePickedISO(URL(fileURLWithPath: "/tmp/m3-source.iso"))
+        try await waitUntil { viewModel.isoReport != nil && !viewModel.isOperationActive }
+        viewModel.handlePickedFolder(URL(fileURLWithPath: "/tmp/m3-target", isDirectory: true))
+        try await waitUntil { viewModel.selectedDestination != nil && viewModel.destinationMetadata != nil
+            && !viewModel.compatibilityPlanning && !viewModel.isOperationActive }
+        return viewModel
+    }
+
+    func testConfirmationIsInvalidatedBySourceOrDestinationReselection() async throws {
+        let service = ExtractionServiceStub { _, _, _, _, _ in Self.extractionReport(.succeeded) }
+        let viewModel = try await makeExtractionViewModel(service: service)
+        viewModel.requestExtractionConfirmation()
+        XCTAssertTrue(viewModel.isShowingExtractionConfirmation)
+        viewModel.handlePickedFolder(URL(fileURLWithPath: "/tmp/new-target", isDirectory: true))
+        viewModel.confirmExtraction()
+        XCTAssertFalse(viewModel.isShowingExtractionConfirmation)
+        try await waitUntil { viewModel.selectedDestination?.url.path == "/tmp/new-target"
+            && !viewModel.isOperationActive }
+        XCTAssertEqual(service.callCount, 0)
+
+        viewModel.requestExtractionConfirmation()
+        viewModel.handlePickedISO(URL(fileURLWithPath: "/tmp/new-source.iso"))
+        viewModel.confirmExtraction()
+        XCTAssertEqual(service.callCount, 0)
+        try await waitUntil { viewModel.isoReport?.filename == "new-source.iso" && !viewModel.isOperationActive }
+    }
+
+    func testExtractionCancellationRetainsOperationAdmissionUntilWorkerReturns() async throws {
+        let started = expectation(description: "Extraction worker entered")
+        let startedBox = ExpectationBox(started)
+        let release = DispatchSemaphore(value: 0)
+        let service = ExtractionServiceStub { _, _, _, token, _ in
+            startedBox.fulfill()
+            release.wait()
+            return Self.extractionReport(.cancelled, bytes: 12_345, files: 1,
+                cleanup: .completed(removedPartialFileCount: 2), cancelled: token.isCancelled)
+        }
+        let viewModel = try await makeExtractionViewModel(service: service)
+        viewModel.requestExtractionConfirmation()
+        viewModel.confirmExtraction()
+        await fulfillment(of: [started], timeout: 2)
+        viewModel.cancelExtraction()
+        XCTAssertTrue(viewModel.extractionCancellationRequested)
+        XCTAssertEqual(viewModel.extractionStage, .cancelling)
+        XCTAssertTrue(viewModel.isOperationActive)
+        viewModel.runUSBAccessTest()
+        viewModel.requestDiagnosticProbe()
+        viewModel.handlePickedFolder(URL(fileURLWithPath: "/tmp/must-not-replace", isDirectory: true))
+        viewModel.handlePickedISO(URL(fileURLWithPath: "/tmp/must-not-replace.iso"))
+        XCTAssertTrue(viewModel.isOperationActive, "M0 must not start while cancelled extraction is still cleaning up.")
+        XCTAssertFalse(viewModel.isShowingProbeConfirmation)
+        XCTAssertEqual(viewModel.selectedDestination?.url.path, "/tmp/m3-target")
+        XCTAssertEqual(viewModel.selectedISOMetadata?.filename, "m3-source.iso")
+        release.signal()
+        try await waitUntil { viewModel.extractionReport != nil && !viewModel.isOperationActive }
+        XCTAssertEqual(viewModel.extractionReport?.outcome, .cancelled)
+        XCTAssertEqual(viewModel.extractionReport?.result?.bytesWritten, 12_345)
+        XCTAssertEqual(service.cancellationCallCount, 1)
+    }
+
+    func testTerminalProgressCannotUnlockOrPublishSuccessBeforeServiceReturns() async throws {
+        let started = expectation(description: "Terminal callback sent")
+        let startedBox = ExpectationBox(started)
+        let release = DispatchSemaphore(value: 0)
+        let callbackBox = ProgressCallbackBox()
+        let service = ExtractionServiceStub { _, _, _, _, callback in
+            callbackBox.set(callback)
+            callback?(try! ExtractionProgressSnapshot(stage: .completed, processedBytes: 50,
+                totalBytes: 50, processedFiles: 1, totalFiles: 1))
+            startedBox.fulfill()
+            release.wait()
+            return Self.extractionReport(.failed, bytes: 50, files: 1,
+                cleanup: .completed(removedPartialFileCount: 1))
+        }
+        let viewModel = try await makeExtractionViewModel(service: service)
+        viewModel.requestExtractionConfirmation()
+        viewModel.confirmExtraction()
+        await fulfillment(of: [started], timeout: 2)
+        try await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertNil(viewModel.extractionReport)
+        XCTAssertTrue(viewModel.isOperationActive)
+        XCTAssertNotEqual(viewModel.extractionStage, .completed)
+        release.signal()
+        try await waitUntil { viewModel.extractionReport != nil && !viewModel.isOperationActive }
+        XCTAssertEqual(viewModel.extractionReport?.outcome, .failed)
+        XCTAssertEqual(viewModel.extractionStage, .failed)
+        callbackBox.send(try ExtractionProgressSnapshot(stage: .extracting, processedBytes: 1, totalBytes: 50))
+        try await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(viewModel.extractionStage, .failed, "Late progress must not regress a terminal result.")
+    }
+
+    func testExtractionFailureAndIncompleteCleanupRemainVisible() async throws {
+        for (outcome, cleanup) in [
+            (ExtractionTerminalOutcome.failed, ExtractionCleanupOutcome.completed(removedPartialFileCount: 1)),
+            (.incompleteCleanup, .incomplete(removedPartialFileCount: 1,
+                remainingPartialFileCount: nil, message: "One owned file could not be safely removed."))
+        ] {
+            let service = ExtractionServiceStub { _, _, _, _, _ in
+                Self.extractionReport(outcome, bytes: 64, files: 0, cleanup: cleanup)
+            }
+            let viewModel = try await makeExtractionViewModel(service: service)
+            viewModel.requestExtractionConfirmation()
+            viewModel.confirmExtraction()
+            try await waitUntil { viewModel.extractionReport != nil && !viewModel.isOperationActive }
+            XCTAssertEqual(viewModel.extractionReport?.outcome, outcome)
+            XCTAssertEqual(viewModel.extractionReport?.result?.cleanup, cleanup)
+            XCTAssertEqual(viewModel.extractionReport?.result?.bytesWritten, 64)
+        }
+    }
+
+    func testPickerCallbacksAreBoundToTheirPresentationRequest() async throws {
+        let service = ExtractionServiceStub { _, _, _, _, _ in Self.extractionReport(.succeeded) }
+        let viewModel = FlashPortViewModel(runner: Self.makeRunner(), extractionService: service)
+        viewModel.openISOFilePicker()
+        let firstRequest = try XCTUnwrap(viewModel.isoPickerRequestID)
+        viewModel.handleISOPickerCancelled(requestID: UUID())
+        XCTAssertTrue(viewModel.isShowingISOFilePicker)
+        viewModel.handlePickedISO(URL(fileURLWithPath: "/tmp/stale.iso"), requestID: UUID())
+        XCTAssertNil(viewModel.selectedISOMetadata)
+        viewModel.handlePickedISO(URL(fileURLWithPath: "/tmp/current.iso"), requestID: firstRequest)
+        try await waitUntil { viewModel.isoReport != nil && !viewModel.isOperationActive }
+        XCTAssertEqual(viewModel.selectedISOMetadata?.filename, "current.iso")
+    }
+
+    func testRejectedFolderSelectionDismissesCurrentPickerAndConsumesRequestID() async throws {
+        let started = expectation(description: "Extraction worker entered")
+        let startedBox = ExpectationBox(started)
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let service = ExtractionServiceStub { _, _, _, _, _ in
+            startedBox.fulfill()
+            release.wait()
+            return Self.extractionReport(.succeeded)
+        }
+        let viewModel = try await makeExtractionViewModel(service: service)
+        let originalDestination = viewModel.selectedDestination?.url
+
+        viewModel.openFolderPicker()
+        let pickerRequest = try XCTUnwrap(viewModel.folderPickerRequestID)
+        XCTAssertTrue(viewModel.isShowingFolderPicker)
+        viewModel.handlePickerCancelled(requestID: UUID())
+        XCTAssertTrue(viewModel.isShowingFolderPicker,
+                      "A stale folder-picker cancellation must not dismiss the current presentation.")
+        viewModel.requestExtractionConfirmation()
+        viewModel.confirmExtraction()
+        await fulfillment(of: [started], timeout: 2)
+
+        viewModel.handlePickedFolder(URL(fileURLWithPath: "/tmp/rejected-during-extraction", isDirectory: true),
+                                     requestID: pickerRequest)
+        XCTAssertFalse(viewModel.isShowingFolderPicker,
+                       "A current picker must dismiss even when the operation gate rejects its selection.")
+        XCTAssertNil(viewModel.folderPickerRequestID)
+        XCTAssertEqual(viewModel.selectedDestination?.url, originalDestination)
+
+        viewModel.handlePickedFolder(URL(fileURLWithPath: "/tmp/stale-after-rejection", isDirectory: true),
+                                     requestID: pickerRequest)
+        XCTAssertEqual(viewModel.selectedDestination?.url, originalDestination,
+                       "A callback from the consumed picker request must remain stale.")
+        release.signal()
+        try await waitUntil { viewModel.extractionReport != nil && !viewModel.isOperationActive }
     }
 }

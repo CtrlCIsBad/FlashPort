@@ -21,6 +21,7 @@ struct ContentView: View {
                                         gentooPlan: viewModel.gentooCompatibilityPlan)
                 }
                 destinationSection
+                extractionSection
                 executionSection
                 if let report = viewModel.report {
                     resultSummarySection(report: report)
@@ -47,6 +48,12 @@ struct ContentView: View {
                 Button("Cancel", role: .cancel) {}
             } message: {
                 Text("FlashPort will temporarily create a unique probe folder and a 4 KiB file, verify exclusive creation and readback, then remove only entries it can prove it created. This writes briefly to the selected destination. It does not extract or format the drive and does not prove that the ISO will boot.")
+            }
+            .confirmationDialog("Confirm File Extraction?", isPresented: $viewModel.isShowingExtractionConfirmation) {
+                Button("Extract Files", role: .destructive) { viewModel.confirmExtraction() }
+                Button("Cancel", role: .cancel) { viewModel.cancelExtractionConfirmation() }
+            } message: {
+                Text("FlashPort will perform a fresh destination preflight and then create extracted files exclusively; existing files are never overwritten or adopted. Preflight includes temporary probe writes. Cancellation triggers cleanup of entries owned by this operation when ownership can be proven; uncertain cleanup is reported and may leave files behind. No formatting is performed, and extraction does not guarantee that the result will boot.")
             }
             .onChange(of: viewModel.selectedDestination) { _ in
                 diagnosticCopyMessage = nil
@@ -76,16 +83,16 @@ struct ContentView: View {
                     .frame(width: 40, height: 40)
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("FlashPort — M0, M1 & M2")
+                    Text("FlashPort — M0 through M3")
                         .font(.headline)
-                    Text("USB Access & Read-Only ISO Inspection")
+                    Text("USB access, ISO analysis & guarded extraction")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
             }
             .padding(.vertical, 4)
 
-            Text("Inspect ISO filesystem and boot evidence read-only, review destination requirements, or run the M0 USB access test.")
+            Text("Inspect ISO filesystem and boot evidence read-only, review destination requirements, run the M0 USB access test, or extract files after fresh preflight and explicit confirmation.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         }
@@ -104,11 +111,12 @@ struct ContentView: View {
             .disabled(!viewModel.canSelectISO)
             .sheet(isPresented: $viewModel.isShowingISOFilePicker) {
                 ISOFilePicker(
-                    onSelect: { url in
-                        viewModel.handlePickedISO(url)
+                    requestID: viewModel.isoPickerRequestID ?? UUID(),
+                    onSelect: { url, requestID in
+                        viewModel.handlePickedISO(url, requestID: requestID)
                     },
-                    onCancel: {
-                        viewModel.handleISOPickerCancelled()
+                    onCancel: { requestID in
+                        viewModel.handleISOPickerCancelled(requestID: requestID)
                     }
                 )
             }
@@ -495,10 +503,12 @@ struct ContentView: View {
                 Button("Cancel compatibility planning", role: .destructive) {
                     viewModel.cancelCompatibilityPlanning()
                 }
+                .disabled(!viewModel.isCompatibilityWorkerActive)
             } else if viewModel.compatibilitySourceAnalysis != nil && viewModel.destinationMetadata != nil {
                 Text("Compatibility planning was cancelled or has not completed.")
                     .font(.footnote).foregroundStyle(.secondary)
                 Button("Retry compatibility planning") { viewModel.retryCompatibilityPlanning() }
+                    .disabled(viewModel.isOperationActive)
             } else {
                 Text("Compatibility outcome is pending destination inspection.")
                     .font(.footnote).foregroundStyle(.secondary)
@@ -549,14 +559,15 @@ struct ContentView: View {
                 Label("Select USB Drive Folder", systemImage: "folder.badge.plus")
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .disabled(viewModel.stage.isRunning || viewModel.isDiagnosticProbeRunning)
+            .disabled(!viewModel.canStartDestinationSelection || viewModel.stage.isRunning || viewModel.isDiagnosticProbeRunning)
             .sheet(isPresented: $viewModel.isShowingFolderPicker) {
                 FolderPicker(
-                    onSelect: { url in
-                        viewModel.handlePickedFolder(url)
+                    requestID: viewModel.folderPickerRequestID ?? UUID(),
+                    onSelect: { url, requestID in
+                        viewModel.handlePickedFolder(url, requestID: requestID)
                     },
-                    onCancel: {
-                        viewModel.handlePickerCancelled()
+                    onCancel: { requestID in
+                        viewModel.handlePickerCancelled(requestID: requestID)
                     }
                 )
             }
@@ -594,9 +605,11 @@ struct ContentView: View {
                         TextField("Boot-visible label (optional)", text: $viewModel.destinationLabelInput)
                             .textInputAutocapitalization(.characters)
                             .autocorrectionDisabled()
+                            .disabled(viewModel.isOperationActive && !viewModel.isCompatibilityWorkerActive)
                         Button("Use this as a user-confirmed label") {
                             viewModel.confirmDestinationLabelInput()
                         }
+                        .disabled(viewModel.isOperationActive && !viewModel.isCompatibilityWorkerActive)
                         Text("Your input remains an assumption; it will not be presented as a verified filesystem label.")
                             .font(.caption2).foregroundStyle(.secondary)
                     }
@@ -609,7 +622,7 @@ struct ContentView: View {
                     if viewModel.isDiagnosticProbeRunning { viewModel.cancelDiagnosticProbe() }
                     else { viewModel.requestDiagnosticProbe() }
                 }
-                .disabled(viewModel.stage.isRunning || viewModel.selectedDestination == nil ||
+                .disabled((viewModel.isOperationActive && !viewModel.isDiagnosticProbeRunning) || viewModel.stage.isRunning || viewModel.selectedDestination == nil ||
                           (!viewModel.isDiagnosticProbeRunning && viewModel.destinationMetadata == nil))
                 if viewModel.isDiagnosticProbeRunning { ProgressView().controlSize(.small) }
                 if let progress = viewModel.diagnosticProbeProgress {
@@ -624,6 +637,10 @@ struct ContentView: View {
                     }
                     if let diagnosticCopyMessage { Text(diagnosticCopyMessage).font(.caption).foregroundStyle(.secondary) }
                 }
+            } else if let selectionError = viewModel.destinationSelectionError {
+                statusText("Destination selection failed: \(selectionError)", color: .orange)
+                Text("Select a destination folder again after correcting the access problem.")
+                    .font(.footnote).foregroundStyle(.secondary)
             } else {
                 HStack(spacing: 8) {
                     Image(systemName: "info.circle")
@@ -656,6 +673,114 @@ struct ContentView: View {
                     .font(.footnote)
                     .foregroundStyle(viewModel.stage == .failed ? .red : .secondary)
             }
+        }
+    }
+
+    private var extractionSection: some View {
+        Section("M3: File Extraction") {
+            if let source = viewModel.selectedISOMetadata {
+                detailRow("Source", value: source.filename)
+            } else {
+                detailRow("Source", value: "No inspected ISO selected")
+            }
+            if let destination = viewModel.selectedDestination {
+                detailRow("Destination", value: destination.displayName)
+            } else {
+                detailRow("Destination", value: "No destination selected")
+            }
+
+            if viewModel.extractionReadinessReasons.isEmpty {
+                statusText("M1 inspection and destination selection are ready. Fresh production preflight remains authoritative.", color: .secondary)
+            } else {
+                ForEach(Array(viewModel.extractionReadinessReasons.enumerated()), id: \.offset) { item in
+                    Text(item.element).font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+
+            if viewModel.isExtractionRunning {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text("\(viewModel.extractionStage.rawValue)")
+                        .font(.footnote)
+                    Spacer()
+                    if viewModel.extractionCancellationRequested {
+                        Text("Cancellation requested")
+                            .font(.caption).foregroundStyle(.orange)
+                    }
+                }
+                if let progress = viewModel.extractionProgress {
+                    if let fraction = progress.fractionCompleted {
+                        ProgressView(value: fraction)
+                    } else {
+                        ProgressView()
+                    }
+                    if let total = progress.totalBytes {
+                        detailRow("Bytes written", value: "\(formatByteCount(progress.processedBytes)) of \(formatByteCount(total))")
+                    } else {
+                        detailRow("Bytes written", value: formatByteCount(progress.processedBytes))
+                    }
+                    if let totalFiles = progress.totalFiles {
+                        detailRow("Files", value: "\(progress.processedFiles) of \(totalFiles)")
+                    } else {
+                        detailRow("Files completed", value: String(progress.processedFiles))
+                    }
+                    if let rate = progress.measuredBytesPerSecond {
+                        detailRow("Throughput", value: String(format: "%.1f MB/s", rate / 1_000_000))
+                    }
+                    if let eta = progress.estimatedSecondsRemaining, eta.isFinite, eta >= 0 {
+                        detailRow("Estimated time remaining", value: String(format: "%.0f s", eta))
+                    }
+                    if let path = progress.currentRelativePath {
+                        detailRow("Current path", value: path.value)
+                    }
+                }
+                Button("Cancel Extraction", role: .destructive) { viewModel.cancelExtraction() }
+                    .disabled(viewModel.extractionCancellationRequested)
+            } else {
+                Button("Prepare and Extract Files") { viewModel.requestExtractionConfirmation() }
+                    .disabled(!viewModel.canRequestExtractionConfirmation)
+            }
+
+            if let report = viewModel.extractionReport, let result = report.result {
+                statusText("Outcome: \(report.outcome.rawValue)",
+                           color: report.outcome == .succeeded ? .green : .orange)
+                detailRow("Bytes written before cleanup", value: formatByteCount(result.bytesWritten))
+                detailRow("Files completed before cleanup", value: String(result.filesCompleted))
+                if let message = report.message { Text(message).font(.footnote).foregroundStyle(.secondary).textSelection(.enabled) }
+                if let preflight = report.preflight {
+                    ForEach(Array(preflight.issues.enumerated()), id: \.offset) { item in
+                        Text("\(item.element.severity.rawValue): \(item.element.message)")
+                            .font(.caption).foregroundStyle(item.element.severity == .blocking ? .red : .secondary)
+                    }
+                }
+                switch result.verification {
+                case .notStarted:
+                    detailRow("Verification", value: "Not completed")
+                case .failed(let failure):
+                    detailRow("Verification", value: "Failed: \(failure.message)")
+                case .passed(let evidence):
+                    detailRow("Byte counts", value: evidence.byteCountsValidated ? "Validated" : "Not validated")
+                    detailRow("Incremental source SHA-256", value: evidence.incrementalSHA256Validated
+                              ? "Validated while streaming; not independent destination readback" : "Not validated")
+                    detailRow("Destination readback", value: evidence.destinationReadbackValidated.map { $0 ? "Validated" : "Failed" } ?? "Not performed")
+                    detailRow("Full source SHA-256", value: evidence.fullSourceSHA256Validated.map { $0 ? "Validated" : "Failed" } ?? "Not performed")
+                }
+                switch result.cleanup {
+                case .notRequired:
+                    detailRow("Cleanup", value: "Not required")
+                case .notAttempted:
+                    detailRow("Cleanup", value: "Not attempted")
+                case .completed(let removed):
+                    detailRow("Cleanup", value: "Completed; removed \(removed) operation-owned entries")
+                case .incomplete(let removed, let remaining, let message):
+                    detailRow("Cleanup", value: "Incomplete; removed \(removed) entries; \(remaining.map { String($0) } ?? "unknown") file(s) may remain")
+                    Text(message).font(.caption).foregroundStyle(.orange).textSelection(.enabled)
+                }
+            } else if let report = viewModel.extractionReport, let message = report.message {
+                statusText("Outcome: \(report.outcome.rawValue) — \(message)", color: .orange)
+            }
+            Text("Extraction eligibility is separate from boot compatibility. Existing files are never overwritten; no format or boot guarantee is made.")
+                .font(.caption2).foregroundStyle(.secondary)
         }
     }
 

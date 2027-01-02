@@ -247,11 +247,40 @@ jobs:
           fi
 
       - name: Upload FlashPort M0 build bundle
+        id: upload_primary
         if: always()
-        uses: actions/upload-artifact@v4
+        continue-on-error: true
+        timeout-minutes: 6
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: flashport-m0-build
           path: build/Artifacts/FlashPort-M0/
-          if-no-files-found: warn
+          if-no-files-found: error
           compression-level: 1
           retention-days: 7
+
+      - name: Retry FlashPort build bundle upload
+        id: upload_fallback
+        if: always() && steps.upload_primary.outcome == 'failure'
+        continue-on-error: true
+        timeout-minutes: 6
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: flashport-m0-build-fallback-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/Artifacts/FlashPort-M0/
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 7
+
+      - name: Fail if artifact uploads failed
+        if: always()
+        shell: bash
+        env:
+          PRIMARY_OUTCOME: ${{ steps.upload_primary.outcome }}
+          FALLBACK_OUTCOME: ${{ steps.upload_fallback.outcome }}
+        run: |
+          set -euo pipefail
+          if [[ "$PRIMARY_OUTCOME" != "success" && "$FALLBACK_OUTCOME" != "success" ]]; then
+            echo "::error::Both the primary and fallback artifact uploads failed."
+            exit 1
+          fi

@@ -8,10 +8,18 @@ struct ProductionExtractionReport: Sendable {
     let message: String?
 }
 
+protocol ProductionExtracting: Sendable {
+    func extract(source: ISOSelectedFileMetadata, destination: SelectedDestination,
+                 expectedInspectionSHA256: String,
+                 cancellation: InspectionCancellationToken,
+                 onProgress: (@Sendable (ExtractionProgressSnapshot) -> Void)?) -> ProductionExtractionReport
+    func cancelActiveOperation()
+}
+
 /// Production operation coordinator. Source identity and inventory preparation happen
 /// against one opened, coordinated source. StreamingExtractionEngine owns all ordered
 /// destination creation, streaming, verification, cancellation, and rollback work.
-final class ProductionExtractionService: @unchecked Sendable {
+final class ProductionExtractionService: ProductionExtracting, @unchecked Sendable {
     private final class BorrowedReader: ByteChunkReading {
         let base: ByteChunkReading
         init(_ base: ByteChunkReading) { self.base = base }
@@ -63,6 +71,7 @@ final class ProductionExtractionService: @unchecked Sendable {
     }
 
     func extract(source selectedSource: ISOSelectedFileMetadata, destination selectedDestination: SelectedDestination,
+                 expectedInspectionSHA256: String,
                  cancellation: InspectionCancellationToken = InspectionCancellationToken(),
                  onProgress: (@Sendable (ExtractionProgressSnapshot) -> Void)? = nil) -> ProductionExtractionReport {
         let operationID = UUID()
@@ -145,6 +154,13 @@ final class ProductionExtractionService: @unchecked Sendable {
                         reader.close()
                         throw ServiceFailure(code: .sourceRead,
                             inspection.errorDescription ?? "Fresh source inspection failed or the opened file changed.")
+                    }
+                    guard let freshlyInspectedSHA256 = inspection.sha256Hex,
+                          Self.isSHA256HexDigest(expectedInspectionSHA256),
+                          freshlyInspectedSHA256.caseInsensitiveCompare(expectedInspectionSHA256) == .orderedSame else {
+                        reader.close()
+                        throw ServiceFailure(code: .sourceChanged,
+                            "The freshly inspected source SHA-256 does not match the completed M1 inspection.")
                     }
 
                     let sourceSession: ExtractionSourceSession
@@ -244,6 +260,12 @@ final class ProductionExtractionService: @unchecked Sendable {
         let code: ExtractionFailureCode
         let message: String
         init(code: ExtractionFailureCode, _ message: String) { self.code = code; self.message = message }
+    }
+
+    private static func isSHA256HexDigest(_ value: String) -> Bool {
+        value.utf8.count == 64 && value.utf8.allSatisfy {
+            (0x30...0x39).contains($0) || (0x41...0x46).contains($0) || (0x61...0x66).contains($0)
+        }
     }
 
     private func selfReleaseSourceScopeIfNeeded(url: URL, held: inout Bool) {

@@ -1,4 +1,5 @@
 import XCTest
+import CryptoKit
 @testable import FlashPort
 
 final class ProductionExtractionServiceTests: XCTestCase {
@@ -163,7 +164,8 @@ final class ProductionExtractionServiceTests: XCTestCase {
         let source = ISOSelectedFileMetadata(url: sourceURL, filename: sourceURL.lastPathComponent,
             exactByteCount: 1, providerLabel: nil, cloudClassification: .local, requiresDownload: false)
         let destination = SelectedDestination(url: FileManager.default.temporaryDirectory, displayName: "test")
-        let report = service.extract(source: source, destination: destination, cancellation: cancellation)
+        let report = service.extract(source: source, destination: destination,
+            expectedInspectionSHA256: String(repeating: "0", count: 64), cancellation: cancellation)
         XCTAssertEqual(report.outcome, .cancelled)
         XCTAssertEqual(scope.starts, 1)
         XCTAssertEqual(scope.stops, 1)
@@ -179,7 +181,8 @@ final class ProductionExtractionServiceTests: XCTestCase {
         let source = ISOSelectedFileMetadata(url: sourceURL, filename: sourceURL.lastPathComponent,
             exactByteCount: 1, providerLabel: nil, cloudClassification: .local, requiresDownload: false)
         let destination = SelectedDestination(url: FileManager.default.temporaryDirectory, displayName: "test")
-        let report = service.extract(source: source, destination: destination)
+        let report = service.extract(source: source, destination: destination,
+                                     expectedInspectionSHA256: String(repeating: "0", count: 64))
         XCTAssertEqual(report.outcome, .failed)
         XCTAssertEqual(sourceScope.starts, 1)
         XCTAssertEqual(sourceScope.stops, 1)
@@ -215,10 +218,13 @@ final class ProductionExtractionServiceTests: XCTestCase {
         let selectedDestination = SelectedDestination(url: destinationURL, displayName: "test")
         let nestedOutcome = OutcomeBox()
         let progress = ProgressBox()
-        let report = service.extract(source: selectedSource, destination: selectedDestination) { snapshot in
+        let expectedDigest = sha256Hex(image)
+        let report = service.extract(source: selectedSource, destination: selectedDestination,
+                                     expectedInspectionSHA256: expectedDigest) { snapshot in
             progress.append(snapshot)
             if nestedOutcome.claim() {
-                nestedOutcome.setIfEmpty(service.extract(source: selectedSource, destination: selectedDestination).outcome)
+                nestedOutcome.setIfEmpty(service.extract(source: selectedSource, destination: selectedDestination,
+                    expectedInspectionSHA256: expectedDigest).outcome)
             }
         }
         XCTAssertEqual(report.outcome, .succeeded, report.message ?? "")
@@ -245,7 +251,8 @@ final class ProductionExtractionServiceTests: XCTestCase {
             userInfo: [NSLocalizedDescriptionKey: "injected post-accessor coordination error"])
         let fixture = try makeServiceFixture(coordinator: coordinator)
         defer { fixture.remove() }
-        let report = fixture.service.extract(source: fixture.source, destination: fixture.destination)
+        let report = fixture.service.extract(source: fixture.source, destination: fixture.destination,
+                                             expectedInspectionSHA256: fixture.sourceSHA256)
         XCTAssertEqual(report.outcome, .failed)
         XCTAssertEqual(report.result?.failure?.code, .sourceRead)
         XCTAssertEqual(report.result?.bytesWritten, UInt64(fixture.payload.count))
@@ -258,6 +265,20 @@ final class ProductionExtractionServiceTests: XCTestCase {
         XCTAssertEqual(fixture.destinationScope.stops, 1)
     }
 
+    func testFreshDigestMismatchFailsBeforeCreatingExtractedEntries() throws {
+        let fixture = try makeServiceFixture(coordinator: Coordinator())
+        defer { fixture.remove() }
+        let report = fixture.service.extract(source: fixture.source, destination: fixture.destination,
+            expectedInspectionSHA256: String(repeating: "f", count: 64))
+        XCTAssertEqual(report.outcome, .failed)
+        XCTAssertEqual(report.result?.failure?.code, .sourceChanged)
+        XCTAssertEqual(report.result?.bytesWritten, 0)
+        XCTAssertEqual(report.result?.filesCompleted, 0)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: fixture.root.path).isEmpty)
+        XCTAssertEqual(fixture.sourceScope.starts, 1)
+        XCTAssertEqual(fixture.sourceScope.stops, 1)
+    }
+
     func testPostEngineCancellationRollsBackBeforeReportingCancelled() throws {
         let coordinator = Coordinator()
         let cancellation = InspectionCancellationToken()
@@ -265,7 +286,7 @@ final class ProductionExtractionServiceTests: XCTestCase {
         let fixture = try makeServiceFixture(coordinator: coordinator)
         defer { fixture.remove() }
         let report = fixture.service.extract(source: fixture.source, destination: fixture.destination,
-                                             cancellation: cancellation)
+            expectedInspectionSHA256: fixture.sourceSHA256, cancellation: cancellation)
         XCTAssertEqual(report.outcome, .cancelled)
         XCTAssertEqual(report.result?.bytesWritten, UInt64(fixture.payload.count))
         XCTAssertEqual(report.result?.filesCompleted, 2)
@@ -287,7 +308,8 @@ final class ProductionExtractionServiceTests: XCTestCase {
             try? FileManager.default.moveItem(at: replacement, to: path)
         }
         defer { fixture.remove() }
-        let report = fixture.service.extract(source: fixture.source, destination: fixture.destination)
+        let report = fixture.service.extract(source: fixture.source, destination: fixture.destination,
+                                             expectedInspectionSHA256: fixture.sourceSHA256)
         XCTAssertEqual(report.outcome, .incompleteCleanup)
         XCTAssertTrue(report.result?.cleanup.isIncomplete ?? false)
         XCTAssertEqual(report.result?.failure?.code, .sourceRead)
@@ -306,6 +328,7 @@ final class ProductionExtractionServiceTests: XCTestCase {
         let root: URL
         let sourceURL: URL
         let payload: Data
+        let sourceSHA256: String
         let sourceScope: Scope
         let destinationScope: Scope
         func remove() {
@@ -340,7 +363,12 @@ final class ProductionExtractionServiceTests: XCTestCase {
             exactByteCount: UInt64(image.count), providerLabel: nil, cloudClassification: .local, requiresDownload: false)
         return ServiceFixture(service: service, source: selectedSource,
             destination: SelectedDestination(url: root, displayName: "test"), root: root,
-            sourceURL: sourceURL, payload: payload, sourceScope: sourceScope, destinationScope: destinationScope)
+            sourceURL: sourceURL, payload: payload, sourceSHA256: sha256Hex(image),
+            sourceScope: sourceScope, destinationScope: destinationScope)
+    }
+
+    private func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
     private func makeImage(payload: Data) -> Data {

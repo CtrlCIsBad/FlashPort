@@ -18,8 +18,49 @@ private actor ISOSelectionValidationQueue {
 }
 
 private enum DestinationInspectionTaskResult: Sendable {
-    case success(DestinationVolumeMetadata)
-    case failure(String)
+    case success(SelectedDestination, DestinationVolumeMetadata)
+    case metadataFailure(SelectedDestination, String)
+    case validationFailure(String)
+}
+
+private enum ExclusiveViewModelOperation: Equatable {
+    case storageTest
+    case deleteTestFile
+    case diagnosticProbe
+    case isoInspection
+    case destinationInspection
+    case compatibilityPlanning
+    case extraction
+}
+
+/// The service already coalesces progress. This relay adds a second bounded handoff so
+/// a busy MainActor retains at most one pending UI snapshot.
+private final class ExtractionProgressRelay: @unchecked Sendable {
+    private let lock = NSLock()
+    private var latest: ExtractionProgressSnapshot?
+    private var scheduled = false
+    private let update: @MainActor (ExtractionProgressSnapshot) -> Void
+
+    init(update: @escaping @MainActor (ExtractionProgressSnapshot) -> Void) { self.update = update }
+
+    func report(_ value: ExtractionProgressSnapshot) {
+        lock.lock()
+        latest = value
+        let shouldSchedule = !scheduled
+        if shouldSchedule { scheduled = true }
+        lock.unlock()
+        guard shouldSchedule else { return }
+        Task { @MainActor [weak self] in self?.deliverLatest() }
+    }
+
+    @MainActor private func deliverLatest() {
+        lock.lock()
+        let value = latest
+        latest = nil
+        scheduled = false
+        lock.unlock()
+        if let value { update(value) }
+    }
 }
 
 @MainActor
@@ -70,10 +111,18 @@ final class FlashPortViewModel: ObservableObject {
     @Published private(set) var gentooCompatibilityPlan: GentooCompatibilityPlan?
     @Published private(set) var compatibilityPlanning = false
 
+    // MARK: - M3 Extraction State
+    @Published var isShowingExtractionConfirmation = false
+    @Published private(set) var extractionStage: ExtractionOperationStage = .idle
+    @Published private(set) var extractionProgress: ExtractionProgressSnapshot?
+    @Published private(set) var extractionCancellationRequested = false
+    @Published private(set) var extractionReport: ProductionExtractionReport?
+
     // Destination metadata is intentionally separate from M0's folder-access proof.
     @Published private(set) var destinationMetadata: DestinationVolumeMetadata?
     @Published private(set) var destinationMetadataIsLoading = false
     @Published private(set) var destinationMetadataError: String?
+    @Published private(set) var destinationSelectionError: String?
     @Published var destinationLabelInput = ""
 
     private let runner: StorageRoundTripRunner
@@ -81,6 +130,18 @@ final class FlashPortViewModel: ObservableObject {
     private let isoValidationQueue: ISOSelectionValidationQueue
     private let destinationInspector: DestinationVolumeInspecting
     private let compatibilityPlanner: CompatibilityPlanning
+    private let extractionService: ProductionExtracting
+    private var activeOperationID: UUID?
+    private var activeOperation: ExclusiveViewModelOperation?
+    private var pendingISOURL: URL?
+    private var pendingDestinationURL: URL?
+    private var compatibilityRecalculationPending = false
+    private(set) var folderPickerRequestID: UUID?
+    private(set) var isoPickerRequestID: UUID?
+    private var confirmedExtractionSelection: (source: URL, destination: URL,
+                                                sourceGeneration: UInt64, destinationGeneration: UInt64)?
+    private var sourceSelectionGeneration: UInt64 = 0
+    private var destinationSelectionGeneration: UInt64 = 0
     private var isoSelectionGeneration: UInt64 = 0
     private var isoValidationTask: Task<Void, Never>?
     private var isoValidationCancellationToken: InspectionCancellationToken?
@@ -95,6 +156,8 @@ final class FlashPortViewModel: ObservableObject {
     private var diagnosticProbeToken: InspectionCancellationToken?
     private var diagnosticProbeTask: Task<Void, Never>?
     private var diagnosticProbeGeneration: UInt64 = 0
+    private var extractionToken: InspectionCancellationToken?
+    private var extractionTask: Task<Void, Never>?
 
     init(
         runner: StorageRoundTripRunner = StorageRoundTripRunner(
@@ -103,19 +166,93 @@ final class FlashPortViewModel: ObservableObject {
         ),
         isoInspector: ISOInspecting = SystemISOInspectionService(),
         destinationInspector: DestinationVolumeInspecting = DestinationVolumeInspectionService(),
-        compatibilityPlanner: CompatibilityPlanning = SystemCompatibilityPlanner()
+        compatibilityPlanner: CompatibilityPlanning = SystemCompatibilityPlanner(),
+        extractionService: ProductionExtracting = ProductionExtractionService()
     ) {
         self.runner = runner
         self.isoInspector = isoInspector
         self.isoValidationQueue = ISOSelectionValidationQueue(inspector: isoInspector)
         self.destinationInspector = destinationInspector
         self.compatibilityPlanner = compatibilityPlanner
+        self.extractionService = extractionService
+    }
+
+    var isOperationActive: Bool { activeOperationID != nil }
+    var isExtractionRunning: Bool { activeOperation == .extraction }
+    var isCompatibilityWorkerActive: Bool { activeOperation == .compatibilityPlanning }
+    var canStartDestinationSelection: Bool {
+        activeOperationID == nil || activeOperation == .destinationInspection || activeOperation == .compatibilityPlanning
+    }
+    var canStartISOSelection: Bool { activeOperationID == nil || activeOperation == .isoInspection }
+    var canRequestExtractionConfirmation: Bool {
+        !isOperationActive && selectedISOMetadata != nil && selectedDestination != nil
+            && isoStage == .complete && isoReport?.sha256Hex != nil
+    }
+
+    var extractionReadinessReasons: [String] {
+        var reasons: [String] = []
+        if selectedISOMetadata == nil || isoStage != .complete { reasons.append("Complete ISO inspection first.") }
+        if isoReport?.sha256Hex == nil { reasons.append("A completed M1 SHA-256 digest is required.") }
+        if selectedDestination == nil { reasons.append("Select a destination volume root.") }
+        if isOperationActive { reasons.append("Another operation is still running or cleaning up.") }
+        return reasons
+    }
+
+    private func beginOperation(_ operation: ExclusiveViewModelOperation) -> UUID? {
+        guard activeOperationID == nil else { return nil }
+        let id = UUID()
+        activeOperationID = id
+        activeOperation = operation
+        return id
+    }
+
+    private func finishOperation(_ id: UUID) {
+        guard activeOperationID == id else { return }
+        switch activeOperation {
+        case .some(.isoInspection):
+            isoValidationTask = nil
+            isoInspectionTask = nil
+            isoValidationCancellationToken = nil
+            isoCancellationToken = nil
+        case .some(.destinationInspection):
+            destinationInspectionTask = nil
+            destinationCancellationToken = nil
+            destinationMetadataIsLoading = false
+        case .some(.compatibilityPlanning):
+            compatibilityPlanningTask = nil
+            compatibilityPlanningToken = nil
+        case .some(.diagnosticProbe):
+            diagnosticProbeTask = nil
+            diagnosticProbeToken = nil
+            isDiagnosticProbeRunning = false
+        case .some(.extraction):
+            extractionTask = nil
+            extractionToken = nil
+        case .some(.storageTest), .some(.deleteTestFile), .none:
+            break
+        }
+        activeOperationID = nil
+        activeOperation = nil
+        if let url = pendingISOURL {
+            pendingISOURL = nil
+            startISOOperation(for: url, generation: isoSelectionGeneration)
+            return
+        }
+        if let url = pendingDestinationURL {
+            pendingDestinationURL = nil
+            startDestinationInspection(for: url, generation: destinationInspectionGeneration)
+            return
+        }
+        if compatibilityRecalculationPending {
+            compatibilityRecalculationPending = false
+            recalculateCompatibility()
+        }
     }
 
     // MARK: - M0 Actions
 
     var canRunTest: Bool {
-        selectedDestination != nil && !stage.isRunning && !isDiagnosticProbeRunning
+        selectedDestination != nil && !stage.isRunning && !isDiagnosticProbeRunning && !isOperationActive
     }
 
     var canDeleteGeneratedFile: Bool {
@@ -124,6 +261,7 @@ final class FlashPortViewModel: ObservableObject {
               selectedDestination != nil,
               !isDiagnosticProbeRunning,
               !stage.isRunning,
+              !isOperationActive,
               deletedFilename != report.generatedFilename else {
             return false
         }
@@ -131,48 +269,56 @@ final class FlashPortViewModel: ObservableObject {
     }
 
     func openFolderPicker() {
-        guard !isDiagnosticProbeRunning else { return }
+        guard canStartDestinationSelection else { return }
         statusError = nil
+        folderPickerRequestID = UUID()
         isShowingFolderPicker = true
     }
 
-    func handlePickedFolder(_ url: URL) {
-        guard !isDiagnosticProbeRunning else { return }
+    func handlePickedFolder(_ url: URL, requestID: UUID? = nil) {
+        if let requestID {
+            guard requestID == folderPickerRequestID else { return }
+        }
+        folderPickerRequestID = nil
+        isShowingFolderPicker = false
+        guard activeOperation != .extraction, canStartDestinationSelection else { return }
+        destinationGenerationDidChange()
         diagnosticProbeGeneration &+= 1
         diagnosticProbeReport = nil
         diagnosticProbeProgress = nil
-        isShowingFolderPicker = false
         statusError = nil
         deletedFilename = nil
-
-        do {
-            let validated = try runner.validateDestination(url)
-            selectedDestination = validated
-            stage = .idle
-            report = nil
-            resetDestinationInspection()
-            inspectDestinationMetadata(for: validated)
-        } catch {
-            selectedDestination = nil
-            report = nil
-            resetDestinationInspection()
-            stage = .failed
-            statusError = FlashPortError.mapSystemError(error, operation: "folder selection").localizedDescription
+        report = nil
+        stage = .idle
+        selectedDestination = nil
+        resetDestinationInspectionState()
+        if activeOperation == .destinationInspection || activeOperation == .compatibilityPlanning {
+            if activeOperation == .destinationInspection { destinationCancellationToken?.cancel() }
+            else { cancelCompatibilityWorkerForReplacement() }
+            pendingDestinationURL = url
+            destinationMetadataIsLoading = true
+            return
         }
+        startDestinationInspection(for: url, generation: destinationInspectionGeneration)
     }
 
-    func handlePickerCancelled() {
+    func handlePickerCancelled(requestID: UUID? = nil) {
+        if let requestID {
+            guard requestID == folderPickerRequestID else { return }
+            folderPickerRequestID = nil
+        }
         isShowingFolderPicker = false
     }
 
     func runUSBAccessTest() {
-        guard !isDiagnosticProbeRunning else { return }
+        guard let operationID = beginOperation(.storageTest) else { return }
         guard let destination = selectedDestination else {
             statusError = FlashPortError.noDestinationSelected.localizedDescription
             stage = .failed
+            finishOperation(operationID)
             return
         }
-        guard !stage.isRunning else { return }
+        guard !stage.isRunning, !isDiagnosticProbeRunning else { finishOperation(operationID); return }
 
         statusError = nil
         deletedFilename = nil
@@ -181,7 +327,8 @@ final class FlashPortViewModel: ObservableObject {
 
         let runner = self.runner
         let stageReporter = StorageTestStageReporter { [weak self] newStage in
-            self?.stage = newStage
+            guard let self, self.activeOperationID == operationID else { return }
+            self.stage = newStage
         }
         Task { [weak self] in
             let result = await Task.detached(priority: .userInitiated) {
@@ -194,15 +341,17 @@ final class FlashPortViewModel: ObservableObject {
             }.value
 
             guard let self else { return }
+            guard self.activeOperationID == operationID else { return }
             self.report = result
             self.stage = result.passed ? .passed : .failed
             self.statusError = result.errorDescription
+            self.finishOperation(operationID)
         }
     }
 
     func requestDiagnosticProbe() {
         guard selectedDestination != nil, destinationMetadata != nil,
-              !isDiagnosticProbeRunning, !stage.isRunning else { return }
+              !isDiagnosticProbeRunning, !stage.isRunning, !isOperationActive else { return }
         isShowingProbeConfirmation = true
     }
 
@@ -215,7 +364,8 @@ final class FlashPortViewModel: ObservableObject {
         guard isShowingProbeConfirmation else { return }
         isShowingProbeConfirmation = false
         guard let destination = selectedDestination, let metadata = destinationMetadata,
-              !isDiagnosticProbeRunning, !stage.isRunning else { return }
+              !isDiagnosticProbeRunning, !stage.isRunning,
+              let operationID = beginOperation(.diagnosticProbe) else { return }
         isDiagnosticProbeRunning = true
         diagnosticProbeReport = nil
         diagnosticProbeProgress = "Starting diagnostic probe…"
@@ -245,12 +395,13 @@ final class FlashPortViewModel: ObservableObject {
                 }
             }.value
             guard let self, self.diagnosticProbeGeneration == generation,
-                  self.diagnosticProbeToken === token else { return }
+                  self.diagnosticProbeToken === token, self.activeOperationID == operationID else { return }
             self.diagnosticProbeTask = nil
             self.diagnosticProbeToken = nil
             self.isDiagnosticProbeRunning = false
             self.diagnosticProbeReport = result
             self.diagnosticProbeProgress = result.progress
+            self.finishOperation(operationID)
         }
     }
 
@@ -261,6 +412,8 @@ final class FlashPortViewModel: ObservableObject {
 
     func confirmDeleteGeneratedTestFile() {
         isShowingDeleteConfirmation = false
+        guard let operationID = beginOperation(.deleteTestFile) else { return }
+        defer { finishOperation(operationID) }
         guard !isDiagnosticProbeRunning else { return }
         guard let destination = selectedDestination,
               let fileURL = report?.writtenFileURL else {
@@ -280,25 +433,39 @@ final class FlashPortViewModel: ObservableObject {
     // MARK: - M1 Actions
 
     var canSelectISO: Bool {
-        !isoStage.isRunning
+        !isOperationActive
     }
 
     var canRetryISOInspection: Bool {
-        selectedISOMetadata != nil && !isoStage.isRunning && (isoStage == .cancelled || isoStage == .failed)
+        selectedISOMetadata != nil && !isoStage.isRunning && !isOperationActive
+            && (isoStage == .cancelled || isoStage == .failed)
     }
 
     func openISOFilePicker() {
         guard canSelectISO else { return }
+        isoPickerRequestID = UUID()
         isShowingISOFilePicker = true
     }
 
-    func handleISOPickerCancelled() {
+    func handleISOPickerCancelled(requestID: UUID? = nil) {
+        if let requestID {
+            guard requestID == isoPickerRequestID else { return }
+            isoPickerRequestID = nil
+        }
         isShowingISOFilePicker = false
     }
 
-    func handlePickedISO(_ url: URL) {
+    func handlePickedISO(_ url: URL, requestID: UUID? = nil) {
+        if let requestID {
+            guard requestID == isoPickerRequestID else { return }
+            isoPickerRequestID = nil
+        }
         isShowingISOFilePicker = false
-        resetActiveISOOperations()
+        guard activeOperationID == nil || activeOperation == .isoInspection else { return }
+        invalidateExtractionConfirmation()
+        sourceSelectionGeneration &+= 1
+        isoSelectionGeneration &+= 1
+        resetExtractionState()
         let generation = isoSelectionGeneration
 
         selectedISOMetadata = nil
@@ -308,55 +475,31 @@ final class FlashPortViewModel: ObservableObject {
         compatibilityPlan = nil
         gentooCompatibilityPlan = nil
         isoStage = .validatingSelection
-
-        let validationToken = InspectionCancellationToken()
-        isoValidationCancellationToken = validationToken
-        let validationQueue = self.isoValidationQueue
-        isoValidationTask = Task { [weak self] in
-            do {
-                let metadata = try await validationQueue.validate(at: url, cancellation: validationToken)
-
-                guard let self,
-                      self.isoSelectionGeneration == generation,
-                      self.isoValidationCancellationToken === validationToken,
-                      !Task.isCancelled else { return }
-                self.isoValidationCancellationToken = nil
-                self.isoValidationTask = nil
-                self.selectedISOMetadata = metadata
-                self.startISOInspection(for: metadata, generation: generation)
-            } catch is CancellationError {
-                // Superseded or cancelled; leave newer state intact.
-            } catch {
-                guard let self,
-                      self.isoSelectionGeneration == generation,
-                      self.isoValidationCancellationToken === validationToken,
-                      !Task.isCancelled else { return }
-                self.isoValidationCancellationToken = nil
-                self.isoValidationTask = nil
-                self.selectedISOMetadata = nil
-                self.isoReport = nil
-                self.isoStage = .failed
-                self.isoError = FlashPortError.mapSystemError(error, operation: "inspection").localizedDescription
-            }
+        if activeOperation == .isoInspection {
+            isoValidationCancellationToken?.cancel()
+            isoCancellationToken?.cancel()
+            pendingISOURL = url
+            return
         }
+        startISOOperation(for: url, generation: generation)
     }
 
     func retryISOInspection() {
-        guard let metadata = selectedISOMetadata, !isoStage.isRunning else { return }
-        resetActiveISOOperations()
+        guard let metadata = selectedISOMetadata, !isoStage.isRunning, activeOperationID == nil else { return }
         startISOInspection(for: metadata, generation: isoSelectionGeneration)
     }
 
     func retryDestinationMetadataInspection() {
-        guard let destination = selectedDestination, !destinationMetadataIsLoading else { return }
-        resetDestinationInspection()
-        inspectDestinationMetadata(for: destination)
+        guard let destination = selectedDestination, !destinationMetadataIsLoading, activeOperationID == nil else { return }
+        destinationGenerationDidChange()
+        startDestinationInspection(for: destination.url, generation: destinationInspectionGeneration)
     }
 
     /// Stores an explicitly user-asserted label separately. It may inform conditional,
     /// read-only Gentoo proposals but never satisfies independent verification requirements.
     func confirmDestinationLabelInput() {
-        guard let destinationMetadata else { return }
+        guard (activeOperationID == nil || activeOperation == .compatibilityPlanning),
+              let destinationMetadata else { return }
         let value = destinationLabelInput.trimmingCharacters(in: .whitespacesAndNewlines)
         destinationLabelInput = value
         self.destinationMetadata = destinationMetadata.confirmingBootVisibleLabel(value.isEmpty ? nil : value)
@@ -364,23 +507,25 @@ final class FlashPortViewModel: ObservableObject {
     }
 
     func cancelCompatibilityPlanning() {
+        guard activeOperation == .compatibilityPlanning || compatibilityRecalculationPending else { return }
         compatibilityPlanningGeneration &+= 1
         compatibilityPlanningToken?.cancel()
-        compatibilityPlanningToken = nil
-        compatibilityPlanningTask?.cancel()
-        compatibilityPlanningTask = nil
+        compatibilityRecalculationPending = false
         compatibilityPlanning = false
         compatibilityPlan = nil
         gentooCompatibilityPlan = nil
     }
 
     func retryCompatibilityPlanning() {
+        guard activeOperationID == nil else { return }
         recalculateCompatibility()
     }
 
     func cancelISOInspection() {
         guard isoStage.isRunning else { return }
-        resetActiveISOOperations()
+        isoValidationCancellationToken?.cancel()
+        isoCancellationToken?.cancel()
+        pendingISOURL = nil
         isoStage = .cancelled
         isoError = FlashPortError.inspectionCancelled.localizedDescription
         isoReport = nil
@@ -389,20 +534,94 @@ final class FlashPortViewModel: ObservableObject {
         gentooCompatibilityPlan = nil
     }
 
-    private func resetActiveISOOperations() {
-        isoSelectionGeneration &+= 1
-        isoValidationCancellationToken?.cancel()
-        isoValidationCancellationToken = nil
-        isoValidationTask?.cancel()
-        isoValidationTask = nil
-        isoCancellationToken?.cancel()
-        isoCancellationToken = nil
-        isoInspectionTask?.cancel()
-        isoInspectionTask = nil
-        cancelCompatibilityPlanning()
+    private func startISOOperation(for url: URL, generation: UInt64) {
+        guard let operationID = beginOperation(.isoInspection) else { return }
+        let token = InspectionCancellationToken()
+        isoValidationCancellationToken = token
+        isoCancellationToken = token
+        let queue = isoValidationQueue
+        let inspector = isoInspector
+        isoValidationTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.finishOperation(operationID) }
+            do {
+                let metadata = try await queue.validate(at: url, cancellation: token)
+                guard self.activeOperationID == operationID,
+                      self.isoSelectionGeneration == generation, !token.isCancelled else { return }
+                self.selectedISOMetadata = metadata
+                self.isoValidationCancellationToken = nil
+                self.isoStage = .waitingForProvider
+                let result = await Task.detached(priority: .userInitiated) {
+                    inspector.inspectISO(metadata: metadata, cancellation: token) { [weak self] updatedStage in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.activeOperationID == operationID,
+                                  self.isoSelectionGeneration == generation,
+                                  self.isoCancellationToken === token,
+                                  !token.isCancelled else { return }
+                            self.isoStage = updatedStage
+                        }
+                    }
+                }.value
+                guard self.activeOperationID == operationID,
+                      self.isoSelectionGeneration == generation else { return }
+                self.isoValidationTask = nil
+                self.isoInspectionTask = nil
+                self.isoCancellationToken = nil
+                if token.isCancelled {
+                    self.isoStage = .cancelled
+                    self.isoError = result.errorDescription ?? FlashPortError.inspectionCancelled.localizedDescription
+                    self.isoReport = nil
+                    return
+                }
+                self.isoReport = result
+                self.compatibilitySourceAnalysis = result.compatibilitySourceAnalysis
+                switch result.outcome {
+                case .completed:
+                    self.isoStage = .complete
+                    self.isoError = nil
+                    self.compatibilityRecalculationPending = true
+                case .cancelled:
+                    self.isoStage = .cancelled
+                    self.isoError = result.errorDescription
+                    self.compatibilityPlan = nil
+                    self.gentooCompatibilityPlan = nil
+                case .failed:
+                    self.isoStage = .failed
+                    self.isoError = result.errorDescription
+                    self.compatibilityPlan = nil
+                    self.gentooCompatibilityPlan = nil
+                }
+            } catch is CancellationError {
+                if self.activeOperationID == operationID,
+                   self.isoSelectionGeneration == generation, self.isoStage != .cancelled {
+                    self.isoStage = .cancelled
+                    self.isoError = FlashPortError.inspectionCancelled.localizedDescription
+                }
+                if self.activeOperationID == operationID, self.isoSelectionGeneration == generation {
+                    self.isoValidationCancellationToken = nil
+                    self.isoCancellationToken = nil
+                    self.isoValidationTask = nil
+                    self.isoInspectionTask = nil
+                }
+            } catch {
+                guard self.activeOperationID == operationID,
+                      self.isoSelectionGeneration == generation else { return }
+                self.isoValidationTask = nil
+                self.isoInspectionTask = nil
+                self.isoValidationCancellationToken = nil
+                self.isoCancellationToken = nil
+                if !token.isCancelled {
+                    self.selectedISOMetadata = nil
+                    self.isoReport = nil
+                    self.isoStage = .failed
+                    self.isoError = FlashPortError.mapSystemError(error, operation: "inspection").localizedDescription
+                }
+            }
+        }
     }
 
     private func startISOInspection(for metadata: ISOSelectedFileMetadata, generation: UInt64) {
+        guard let operationID = beginOperation(.isoInspection) else { return }
         isoError = nil
         isoReport = nil
         compatibilitySourceAnalysis = nil
@@ -415,15 +634,18 @@ final class FlashPortViewModel: ObservableObject {
         let inspector = self.isoInspector
 
         isoInspectionTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.finishOperation(operationID) }
             let result = await Task.detached(priority: .userInitiated) {
                 inspector.inspectISO(
                     metadata: metadata,
                     cancellation: token
                 ) { [weak self] updatedStage in
                     Task { @MainActor [weak self] in
-                        guard let self,
+                        guard let self, self.activeOperationID == operationID,
                               self.isoSelectionGeneration == generation,
-                              self.isoCancellationToken === token else {
+                              self.isoCancellationToken === token,
+                              !token.isCancelled else {
                             return
                         }
                         self.isoStage = updatedStage
@@ -431,13 +653,22 @@ final class FlashPortViewModel: ObservableObject {
                 }
             }.value
 
-            guard let self,
+            guard self.activeOperationID == operationID,
                   self.isoSelectionGeneration == generation,
                   self.isoCancellationToken === token else {
                 return
             }
             self.isoCancellationToken = nil
             self.isoInspectionTask = nil
+            if token.isCancelled {
+                self.isoStage = .cancelled
+                self.isoError = result.errorDescription ?? FlashPortError.inspectionCancelled.localizedDescription
+                self.isoReport = nil
+                self.compatibilitySourceAnalysis = nil
+                self.compatibilityPlan = nil
+                self.gentooCompatibilityPlan = nil
+                return
+            }
             self.isoReport = result
             self.compatibilitySourceAnalysis = result.compatibilitySourceAnalysis
 
@@ -445,7 +676,7 @@ final class FlashPortViewModel: ObservableObject {
             case .completed:
                 self.isoStage = .complete
                 self.isoError = nil
-                self.recalculateCompatibility()
+                self.compatibilityRecalculationPending = true
             case .cancelled:
                 self.isoStage = .cancelled
                 self.isoError = result.errorDescription
@@ -460,47 +691,74 @@ final class FlashPortViewModel: ObservableObject {
         }
     }
 
-    private func resetDestinationInspection() {
+    private func destinationGenerationDidChange() {
         destinationInspectionGeneration &+= 1
+        destinationSelectionGeneration &+= 1
         destinationCancellationToken?.cancel()
-        destinationCancellationToken = nil
-        destinationInspectionTask?.cancel()
-        destinationInspectionTask = nil
+        compatibilityRecalculationPending = false
         destinationMetadata = nil
-        destinationMetadataIsLoading = false
         destinationMetadataError = nil
+        destinationSelectionError = nil
         destinationLabelInput = ""
-        recalculateCompatibility()
+        compatibilityPlan = nil
+        gentooCompatibilityPlan = nil
+        invalidateExtractionConfirmation()
+        resetExtractionState()
     }
 
-    private func inspectDestinationMetadata(for destination: SelectedDestination) {
-        let generation = destinationInspectionGeneration
+    private func resetDestinationInspectionState() {
+        destinationMetadataIsLoading = false
+        destinationMetadataError = nil
+        destinationSelectionError = nil
+        destinationLabelInput = ""
+    }
+
+    private func startDestinationInspection(for url: URL, generation: UInt64) {
+        guard let operationID = beginOperation(.destinationInspection) else { return }
         let token = InspectionCancellationToken()
         destinationCancellationToken = token
         destinationMetadataIsLoading = true
         let inspector = destinationInspector
+        let runner = self.runner
         destinationInspectionTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.finishOperation(operationID) }
             let result: DestinationInspectionTaskResult = await Task.detached(priority: .utility) {
+                let destination: SelectedDestination
                 do {
-                    return .success(try inspector.inspect(destination, cancellation: token))
+                    destination = try runner.validateDestination(url)
                 } catch {
-                    return .failure(error.localizedDescription)
+                    return .validationFailure(error.localizedDescription)
+                }
+                do {
+                    return .success(destination, try inspector.inspect(destination, cancellation: token))
+                } catch {
+                    return .metadataFailure(destination, error.localizedDescription)
                 }
             }.value
-            guard let self, self.destinationInspectionGeneration == generation,
-                  self.destinationCancellationToken === token, !Task.isCancelled else { return }
+            guard self.activeOperationID == operationID,
+                  self.destinationInspectionGeneration == generation,
+                  self.destinationCancellationToken === token else { return }
             self.destinationInspectionTask = nil
             self.destinationCancellationToken = nil
             self.destinationMetadataIsLoading = false
             switch result {
-            case .success(let metadata):
+            case .success(let destination, let metadata):
+                self.selectedDestination = destination
                 self.destinationMetadata = metadata
                 self.destinationMetadataError = nil
-                self.recalculateCompatibility()
-            case .failure(let message):
+                self.destinationSelectionError = nil
+                self.compatibilityRecalculationPending = true
+            case .metadataFailure(let destination, let message):
+                self.selectedDestination = destination
                 self.destinationMetadata = nil
                 self.destinationMetadataError = message
-                self.recalculateCompatibility()
+                self.destinationSelectionError = nil
+            case .validationFailure(let message):
+                self.selectedDestination = nil
+                self.destinationMetadata = nil
+                self.destinationMetadataError = nil
+                self.destinationSelectionError = message
             }
         }
     }
@@ -508,28 +766,40 @@ final class FlashPortViewModel: ObservableObject {
     private func recalculateCompatibility() {
         compatibilityPlanningGeneration &+= 1
         compatibilityPlanningToken?.cancel()
-        compatibilityPlanningTask?.cancel()
-        compatibilityPlanningToken = nil
-        compatibilityPlanningTask = nil
         guard let source = compatibilitySourceAnalysis, let destinationMetadata else {
             compatibilityPlanning = false
             compatibilityPlan = nil
             gentooCompatibilityPlan = nil
+            compatibilityRecalculationPending = false
             return
         }
-        let generation = compatibilityPlanningGeneration
+        compatibilityRecalculationPending = true
+        compatibilityPlanning = true
+        compatibilityPlan = nil
+        gentooCompatibilityPlan = nil
+        guard activeOperationID == nil else { return }
+        startCompatibilityPlanning(source: source, destination: destinationMetadata,
+                                   generation: compatibilityPlanningGeneration)
+    }
+
+    private func startCompatibilityPlanning(source: ISOCompatibilitySourceAnalysis,
+                                            destination: DestinationVolumeMetadata,
+                                            generation: UInt64) {
+        guard let operationID = beginOperation(.compatibilityPlanning) else { return }
         let token = InspectionCancellationToken()
         compatibilityPlanningToken = token
         let planner = compatibilityPlanner
         compatibilityPlanning = true
         compatibilityPlan = nil
         gentooCompatibilityPlan = nil
+        compatibilityRecalculationPending = false
         compatibilityPlanningTask = Task { [weak self] in
-            let destination = destinationMetadata
+            guard let self else { return }
+            defer { self.finishOperation(operationID) }
             let result = await Task.detached(priority: .userInitiated) {
                 planner.calculate(source: source, destination: destination, cancellation: token)
             }.value
-            guard let self, self.compatibilityPlanningGeneration == generation,
+            guard self.activeOperationID == operationID, self.compatibilityPlanningGeneration == generation,
                   self.compatibilityPlanningToken === token, !Task.isCancelled else { return }
             self.compatibilityPlanningTask = nil
             self.compatibilityPlanningToken = nil
@@ -537,5 +807,125 @@ final class FlashPortViewModel: ObservableObject {
             self.compatibilityPlan = result.generic
             self.gentooCompatibilityPlan = result.gentoo
         }
+    }
+
+    private func cancelCompatibilityWorkerForReplacement() {
+        compatibilityPlanningGeneration &+= 1
+        compatibilityPlanningToken?.cancel()
+        compatibilityRecalculationPending = false
+        compatibilityPlanning = false
+        compatibilityPlan = nil
+        gentooCompatibilityPlan = nil
+    }
+
+    // MARK: - M3 Extraction
+
+    func requestExtractionConfirmation() {
+        guard canRequestExtractionConfirmation,
+              let source = selectedISOMetadata?.url,
+              let destination = selectedDestination?.url else { return }
+        confirmedExtractionSelection = (source, destination,
+            sourceSelectionGeneration, destinationSelectionGeneration)
+        isShowingExtractionConfirmation = true
+    }
+
+    func cancelExtractionConfirmation() {
+        isShowingExtractionConfirmation = false
+        confirmedExtractionSelection = nil
+    }
+
+    func confirmExtraction() {
+        isShowingExtractionConfirmation = false
+        guard let confirmed = confirmedExtractionSelection,
+              confirmed.sourceGeneration == sourceSelectionGeneration,
+              confirmed.destinationGeneration == destinationSelectionGeneration,
+              confirmed.source == selectedISOMetadata?.url,
+              confirmed.destination == selectedDestination?.url,
+              let source = selectedISOMetadata, let destination = selectedDestination,
+              let sourceDigest = isoReport?.sha256Hex, canRequestExtractionConfirmation,
+              let operationID = beginOperation(.extraction) else {
+            confirmedExtractionSelection = nil
+            return
+        }
+        confirmedExtractionSelection = nil
+        extractionCancellationRequested = false
+        extractionProgress = nil
+        extractionReport = nil
+        extractionStage = .preparing
+        let token = InspectionCancellationToken()
+        extractionToken = token
+        extractionGeneration &+= 1
+        let generation = extractionGeneration
+        let service = extractionService
+        let relay = ExtractionProgressRelay { [weak self] snapshot in
+            guard let self, self.activeOperationID == operationID,
+                  self.extractionGeneration == generation else { return }
+            self.consumeExtractionProgress(snapshot)
+        }
+        extractionTask = Task { [weak self] in
+            guard let self else { return }
+            let result = await Task.detached(priority: .userInitiated) {
+                service.extract(source: source, destination: destination,
+                    expectedInspectionSHA256: sourceDigest, cancellation: token,
+                    onProgress: { relay.report($0) })
+            }.value
+            guard self.activeOperationID == operationID,
+                  self.extractionGeneration == generation else { return }
+            self.extractionTask = nil
+            self.extractionToken = nil
+            self.extractionReport = result
+            self.extractionCancellationRequested = result.result?.cancellationRequested ?? token.isCancelled
+            switch result.outcome {
+            case .succeeded: self.extractionStage = .completed
+            case .cancelled: self.extractionStage = .cancelled
+            case .failed, .incompleteCleanup: self.extractionStage = .failed
+            }
+            self.finishOperation(operationID)
+        }
+    }
+
+    func cancelExtraction() {
+        guard activeOperation == .extraction, let token = extractionToken else { return }
+        extractionCancellationRequested = true
+        extractionStage = .cancelling
+        token.cancel()
+        extractionService.cancelActiveOperation()
+    }
+
+    private var extractionGeneration: UInt64 = 0
+
+    private func consumeExtractionProgress(_ snapshot: ExtractionProgressSnapshot) {
+        guard activeOperation == .extraction, !snapshot.stage.isTerminal else { return }
+        if extractionCancellationRequested,
+           snapshot.stage != .cancelling && snapshot.stage != .cleaningUp { return }
+        if isStageRegression(from: extractionStage, to: snapshot.stage) { return }
+        extractionProgress = snapshot
+        extractionStage = snapshot.stage
+    }
+
+    private func isStageRegression(from current: ExtractionOperationStage,
+                                   to next: ExtractionOperationStage) -> Bool {
+        let rank: [ExtractionOperationStage: Int] = [
+            .idle: 0, .preparing: 1, .preflight: 2, .extracting: 3, .verifying: 4,
+            .finalizing: 5, .cancelling: 6, .cleaningUp: 7, .completed: 8,
+            .cancelled: 8, .failed: 8
+        ]
+        return (rank[next] ?? 0) < (rank[current] ?? 0)
+    }
+
+    private func invalidateExtractionConfirmation() {
+        confirmedExtractionSelection = nil
+        isShowingExtractionConfirmation = false
+    }
+
+    private func resetExtractionState() {
+        extractionGeneration &+= 1
+        extractionToken?.cancel()
+        extractionToken = nil
+        extractionTask = nil
+        extractionCancellationRequested = false
+        extractionProgress = nil
+        extractionReport = nil
+        extractionStage = .idle
     }
 }
