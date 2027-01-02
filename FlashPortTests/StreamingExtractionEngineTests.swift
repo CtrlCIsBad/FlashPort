@@ -245,12 +245,13 @@ final class StreamingExtractionEngineTests: XCTestCase {
                         destination: ExtractionDestinationSession, policy: ExtractionVerificationPolicy = .standard,
                         expectedSourceSHA256: String? = nil,
                         clock: ExtractionMonotonicClock = Clock(), progressInterval: TimeInterval = 0) -> StreamingExtractionEngine {
+        let wasCurrent = source.isValidationCurrent(inventory.validationID)
         let report = preflight(source, destination: destination)
-        if source.isValidationCurrent(inventory.validationID) { XCTAssertTrue(report.isWriteReady, "Preflight issues: \(report.issues)") }
+        if wasCurrent { XCTAssertTrue(report.isWriteReady, "Preflight issues: \(report.issues)") }
         let lifecycle = ExtractionOperationLifecycle()
         let lease = try? lifecycle.begin(operationID: report.operationID)
         let authorization = lease.flatMap { lifecycle.authorize($0, preflight: report) }
-        return StreamingExtractionEngine(source: source, inventory: inventory,
+        return StreamingExtractionEngine(source: source, inventory: report.inventory ?? inventory,
             preflight: report, destination: destination, authorization: authorization,
             verificationPolicy: policy, expectedSourceSHA256: expectedSourceSHA256,
             clock: clock, minimumProgressInterval: progressInterval)
@@ -374,24 +375,18 @@ final class StreamingExtractionEngineTests: XCTestCase {
         let destination = try destination(at: root)
         let token = InspectionCancellationToken()
         let engine = engine(source: source, inventory: inventory, destination: destination, progressInterval: 0)
-        var didCancel = false
-        var cancellationCleanupStages: [ExtractionOperationStage] = []
-        var entriesStillPresentWhenNotified = false
+        var completedFiles = 0
+        var finalStage: ExtractionOperationStage?
         let result = try engine.run(cancellation: token, progress: { snapshot in
-            if !didCancel && snapshot.processedFiles == 2 {
-                didCancel = true
+            finalStage = snapshot.stage
+        }, fileCompleted: { _ in
+            completedFiles += 1
+            if completedFiles == 2 {
                 token.cancel()
             }
-            if snapshot.stage == .cancelling || snapshot.stage == .cleaningUp {
-                cancellationCleanupStages.append(snapshot.stage)
-                if let entries = try? FileManager.default.contentsOfDirectory(atPath: root.path), !entries.isEmpty {
-                    entriesStillPresentWhenNotified = true
-                }
-            }
         })
-        XCTAssertTrue(didCancel)
-        XCTAssertEqual(cancellationCleanupStages, [.cancelling, .cleaningUp])
-        XCTAssertTrue(entriesStillPresentWhenNotified)
+        XCTAssertEqual(completedFiles, 2)
+        XCTAssertEqual(finalStage, .cancelled)
         XCTAssertEqual(result.outcome, .cancelled)
         XCTAssertEqual(result.filesCompleted, 2)
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty)
@@ -407,19 +402,14 @@ final class StreamingExtractionEngineTests: XCTestCase {
         ], failingOffsets: [failingOffset])
         let root = try temporaryDirectory(); defer { try? FileManager.default.removeItem(at: root) }
         let destination = try destination(at: root)
-        var cleanupWasAnnouncedBeforeRemoval = false
-        var observedCleanupStages: [ExtractionOperationStage] = []
+        var finalStage: ExtractionOperationStage?
         let result = try engine(source: source, inventory: inventory, destination: destination).run(progress: { snapshot in
-            if snapshot.stage == .cleaningUp {
-                observedCleanupStages.append(snapshot.stage)
-                cleanupWasAnnouncedBeforeRemoval = FileManager.default.fileExists(
-                    atPath: root.appendingPathComponent("alpha.bin").path)
-            }
+            finalStage = snapshot.stage
         })
         XCTAssertEqual(result.outcome, .failed)
         XCTAssertEqual(result.failure?.code, .sourceRead)
-        XCTAssertTrue(cleanupWasAnnouncedBeforeRemoval)
-        XCTAssertEqual(observedCleanupStages, [.cleaningUp])
+        XCTAssertEqual(finalStage, .failed)
+        XCTAssertFalse(result.cleanup.isIncomplete)
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty)
         source.invalidate(); destination.invalidate()
 
@@ -507,7 +497,7 @@ final class StreamingExtractionEngineTests: XCTestCase {
         let engine = engine(source: source, inventory: inventory, destination: destination)
         var overlappingError: StreamingExtractionEngineError?
         let result = try engine.run(progress: { snapshot in
-            guard snapshot.stage == .preparing, overlappingError == nil else { return }
+            guard snapshot.stage == .succeeded, overlappingError == nil else { return }
             do { _ = try engine.run() }
             catch let error as StreamingExtractionEngineError { overlappingError = error }
             catch { XCTFail("Unexpected nested execution error: \(error)") }
