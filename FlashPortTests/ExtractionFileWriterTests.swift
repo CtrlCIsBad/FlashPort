@@ -47,6 +47,7 @@ final class ExtractionFileWriterTests: XCTestCase {
         private let transitionInode: Bool
         private let failFileStat: Bool
         private let syncInterruptCount: Int
+        private let transitionOnFailedSync: Bool
         private let cancelOnSyncCall: Int?
         private let cancellationDuringSync: InspectionCancellationToken?
         private let cancellationAfterCreate: InspectionCancellationToken?
@@ -62,12 +63,14 @@ final class ExtractionFileWriterTests: XCTestCase {
 
         init(writeMode: WriteMode = .normal, failSync: Bool = false, failClose: Bool = false,
              transitionInode: Bool = false, failFileStat: Bool = false,
-             syncInterruptCount: Int = 0, cancelOnSyncCall: Int? = nil,
+             syncInterruptCount: Int = 0, transitionOnFailedSync: Bool = false,
+             cancelOnSyncCall: Int? = nil,
              cancellationDuringSync: InspectionCancellationToken? = nil,
              cancellationAfterCreate: InspectionCancellationToken? = nil) {
             self.writeMode = writeMode; self.failSync = failSync; self.failClose = failClose
             self.transitionInode = transitionInode; self.failFileStat = failFileStat
             self.syncInterruptCount = syncInterruptCount; self.cancelOnSyncCall = cancelOnSyncCall
+            self.transitionOnFailedSync = transitionOnFailedSync
             self.cancellationDuringSync = cancellationDuringSync
             self.cancellationAfterCreate = cancellationAfterCreate
         }
@@ -183,6 +186,7 @@ final class ExtractionFileWriterTests: XCTestCase {
                 return -1
             }
             if failSync {
+                if transitionOnFailedSync { lock.lock(); isSynchronized = true; lock.unlock() }
                 #if canImport(Darwin)
                 errno = EIO
                 #endif
@@ -374,29 +378,134 @@ final class ExtractionFileWriterTests: XCTestCase {
             XCTAssertFalse(cleanup.isIncomplete, "Matching fstat and no-follow fstatat evidence should permit cleanup.")
         }
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty)
+        XCTAssertEqual(operations.synchronizeCallCount, 1,
+                       "Failure cleanup must fsync before refreshing a FAT-family identity transition.")
+        XCTAssertTrue(writer.journal.diagnosticSnapshot().contains { $0.contains("identity transition") })
+        XCTAssertTrue(writer.journal.diagnosticSnapshot().contains { $0.contains("partial bytes=3") })
         XCTAssertEqual(operations.outstandingDescriptors, 0)
         session.invalidate()
     }
 
-    func testSyncAndCloseFailuresAreReportedAndCleaned() throws {
-        for (operations, operationName) in [(Operations(failSync: true), "fsync"), (Operations(failClose: true), "close")] {
-            let content = Data("failure path".utf8)
-            let (cursor, limits, inventory) = try source(content)
-            let root = try temporaryDirectory(); defer { try? FileManager.default.removeItem(at: root) }
-            let session = try ExtractionDestinationSession(destination: SelectedDestination(url: root, displayName: "test"),
-                coordinator: Coordinator(), operations: operations)
-            let writer = ExtractionFileWriter(destination: session, limits: limits)
-            XCTAssertThrowsError(try writer.writeFile(at: ExtractionRelativePath("payload.bin"), from: cursor,
-                preflight: testPreflight(inventory, destination: session),
-                cancellation: InspectionCancellationToken())) { error in
-                guard case let ExtractionFileWriterError.failed(_, _, message, cleanup) = error else { return XCTFail("Expected a writer failure") }
-                XCTAssertTrue(message.contains(operationName), message)
-                XCTAssertFalse(cleanup.isIncomplete)
+    func testCancellationMidFileSynchronizesAndRefreshesFATIdentityBeforeCleanup() throws {
+        let token = InspectionCancellationToken()
+        let content = Data("cancel after a partial write".utf8)
+        let (cursor, limits, inventory) = try source(content)
+        let root = try temporaryDirectory(); defer { try? FileManager.default.removeItem(at: root) }
+        let unrelated = root.appendingPathComponent("keep.txt")
+        try Data("unrelated".utf8).write(to: unrelated)
+        let operations = Operations(writeMode: .partial, transitionInode: true)
+        let session = try ExtractionDestinationSession(destination: SelectedDestination(url: root, displayName: "test"),
+            coordinator: Coordinator(), operations: operations)
+        let writer = ExtractionFileWriter(destination: session, limits: limits)
+
+        XCTAssertThrowsError(try writer.writeFile(at: ExtractionRelativePath("payload.bin"), from: cursor,
+            preflight: testPreflight(inventory, destination: session), cancellation: token,
+            onBytesWritten: { _ in token.cancel() })) { error in
+            guard case let ExtractionFileWriterError.cancelled(cleanup) = error else {
+                return XCTFail("Expected cancellation after the first partial write.")
             }
-            XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty)
-            XCTAssertEqual(operations.outstandingDescriptors, 0)
-            session.invalidate()
+            XCTAssertEqual(cleanup, .completed(removedPartialFileCount: 1))
         }
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: root.path).contains("keep.txt"))
+        XCTAssertEqual(try Data(contentsOf: unrelated), Data("unrelated".utf8))
+        XCTAssertTrue(writer.journal.diagnosticSnapshot().contains { $0.contains("fsync succeeded") })
+        XCTAssertTrue(writer.journal.diagnosticSnapshot().contains { $0.contains("identity transition") })
+        XCTAssertEqual(operations.synchronizeCallCount, 1)
+        XCTAssertEqual(operations.outstandingDescriptors, 0)
+        session.invalidate()
+    }
+
+    func testFailurePathSynchronizationFailureLeavesTransitionedEntryUntouched() throws {
+        let content = Data("sync failure leaves uncertain ownership".utf8)
+        let (cursor, limits, inventory) = try source(content)
+        let root = try temporaryDirectory(); defer { try? FileManager.default.removeItem(at: root) }
+        let unrelated = root.appendingPathComponent("keep.txt")
+        try Data("unrelated".utf8).write(to: unrelated)
+        let operations = Operations(failSync: true, transitionInode: true, transitionOnFailedSync: true)
+        let session = try ExtractionDestinationSession(destination: SelectedDestination(url: root, displayName: "test"),
+            coordinator: Coordinator(), operations: operations)
+        let writer = ExtractionFileWriter(destination: session, limits: limits)
+
+        XCTAssertThrowsError(try writer.writeFile(at: ExtractionRelativePath("payload.bin"), from: cursor,
+            preflight: testPreflight(inventory, destination: session),
+            cancellation: InspectionCancellationToken())) { error in
+            guard case let ExtractionFileWriterError.cleanupIncomplete(_, code, _, message, cleanup) = error else {
+                return XCTFail("A failed sync with a possible FAT inode transition must retain incomplete cleanup.")
+            }
+            XCTAssertEqual(code, .destinationWrite)
+            XCTAssertTrue(message.contains("fsync"), message)
+            XCTAssertTrue(cleanup.isIncomplete)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("payload.bin").path))
+        XCTAssertEqual(try Data(contentsOf: unrelated), Data("unrelated".utf8))
+        XCTAssertTrue(writer.journal.diagnosticSnapshot().contains { $0.contains("fsync failed") })
+        XCTAssertEqual(operations.synchronizeCallCount, 2,
+                       "The original sync and one independent failure-path sync are both attempted.")
+        XCTAssertEqual(operations.outstandingDescriptors, 0)
+        session.invalidate()
+    }
+
+    func testFailurePathRefreshDoesNotAdoptReplacedDirectoryEntry() throws {
+        let token = InspectionCancellationToken()
+        let content = Data("replace while descriptor remains open".utf8)
+        let (cursor, limits, inventory) = try source(content)
+        let root = try temporaryDirectory(); defer { try? FileManager.default.removeItem(at: root) }
+        let unrelated = root.appendingPathComponent("keep.txt")
+        try Data("unrelated".utf8).write(to: unrelated)
+        let replacement = Data("replacement not owned by extraction".utf8)
+        let operations = Operations(writeMode: .partial)
+        let session = try ExtractionDestinationSession(destination: SelectedDestination(url: root, displayName: "test"),
+            coordinator: Coordinator(), operations: operations)
+        let writer = ExtractionFileWriter(destination: session, limits: limits)
+        var replacementError: Error?
+
+        XCTAssertThrowsError(try writer.writeFile(at: ExtractionRelativePath("payload.bin"), from: cursor,
+            preflight: testPreflight(inventory, destination: session), cancellation: token,
+            onBytesWritten: { _ in
+                guard !token.isCancelled else { return }
+                do {
+                    let path = root.appendingPathComponent("payload.bin")
+                    try FileManager.default.removeItem(at: path)
+                    try replacement.write(to: path)
+                } catch {
+                    replacementError = error
+                }
+                token.cancel()
+            })) { error in
+            guard case let ExtractionFileWriterError.cleanupIncomplete(cancelled, _, _, _, cleanup) = error else {
+                return XCTFail("Replacement must remain unowned and produce incomplete cleanup.")
+            }
+            XCTAssertTrue(cancelled)
+            XCTAssertTrue(cleanup.isIncomplete)
+        }
+        XCTAssertNil(replacementError)
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("payload.bin")), replacement)
+        XCTAssertEqual(try Data(contentsOf: unrelated), Data("unrelated".utf8))
+        XCTAssertTrue(writer.journal.diagnosticSnapshot().contains { $0.contains("identity validation failed") })
+        XCTAssertEqual(operations.outstandingDescriptors, 0)
+        session.invalidate()
+    }
+
+    func testCloseFailureIsReportedAndOwnedFileIsCleaned() throws {
+        let content = Data("close failure path".utf8)
+        let (cursor, limits, inventory) = try source(content)
+        let root = try temporaryDirectory(); defer { try? FileManager.default.removeItem(at: root) }
+        let operations = Operations(failClose: true)
+        let session = try ExtractionDestinationSession(destination: SelectedDestination(url: root, displayName: "test"),
+            coordinator: Coordinator(), operations: operations)
+        let writer = ExtractionFileWriter(destination: session, limits: limits)
+        XCTAssertThrowsError(try writer.writeFile(at: ExtractionRelativePath("payload.bin"), from: cursor,
+            preflight: testPreflight(inventory, destination: session),
+            cancellation: InspectionCancellationToken())) { error in
+            guard case let ExtractionFileWriterError.failed(_, _, message, cleanup) = error else {
+                return XCTFail("Expected a close failure.")
+            }
+            XCTAssertTrue(message.contains("close"), message)
+            XCTAssertFalse(cleanup.isIncomplete)
+        }
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty)
+        XCTAssertEqual(operations.outstandingDescriptors, 0)
+        session.invalidate()
     }
 
     func testCreationOwnershipUncertaintyLeavesPartialFileUntouched() throws {
@@ -441,7 +550,7 @@ final class ExtractionFileWriterTests: XCTestCase {
         session.invalidate()
     }
 
-    func testCancellationStopsRepeatedFsyncEINTRRetries() throws {
+    func testCancellationStopsSuccessFsyncRetriesButFailurePathStillFlushes() throws {
         let token = InspectionCancellationToken()
         let (cursor, limits, inventory) = try source(Data("sync".utf8))
         let root = try temporaryDirectory(); defer { try? FileManager.default.removeItem(at: root) }
@@ -456,7 +565,9 @@ final class ExtractionFileWriterTests: XCTestCase {
             }
             XCTAssertFalse(cleanup.isIncomplete)
         }
-        XCTAssertEqual(operations.synchronizeCallCount, 1, "Cancellation must be checked before the next EINTR retry.")
+        XCTAssertEqual(operations.synchronizeCallCount, 5,
+                       "The cancelled success path stops after its first EINTR; uncancelled failure cleanup retries until fsync succeeds.")
+        XCTAssertTrue(writer.journal.diagnosticSnapshot().contains { $0.contains("fsync succeeded after 3 EINTR retry") })
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty)
         XCTAssertEqual(operations.outstandingDescriptors, 0)
         session.invalidate()
@@ -481,6 +592,18 @@ final class ExtractionFileWriterTests: XCTestCase {
         }
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty)
         session.invalidate()
+    }
+
+    func testOwnershipDiagnosticsRemainBounded() {
+        let journal = ExtractionOwnershipJournal()
+        let oversized = String(repeating: "é", count: 1_000)
+        for index in 0..<100 {
+            journal.recordDiagnostic("entry \(index): \(oversized)")
+        }
+        let diagnostics = journal.diagnosticSnapshot()
+        XCTAssertEqual(diagnostics.count, 64)
+        XCTAssertTrue(diagnostics.allSatisfy { $0.utf8.count <= 512 })
+        XCTAssertTrue(diagnostics.last?.contains("omitted at the bounded limit") == true)
     }
 
     func testCleanupLeavesReplacedSymlinkUntouched() throws {

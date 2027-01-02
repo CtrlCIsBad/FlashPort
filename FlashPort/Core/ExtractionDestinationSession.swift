@@ -342,9 +342,9 @@ final class ExtractionDestinationSession {
             var fileDescriptor: Int32? = descriptor
             do {
                 try journal.markCreated(recordID)
-                let initialIdentity = try Self.validatedFileIdentity(descriptor: descriptor, parent: parent, leaf: leaf,
+                let initialFileState = try Self.validatedFileState(descriptor: descriptor, parent: parent, leaf: leaf,
                     rootDevice: rootInfo.st_dev, path: path.value, operations: operations)
-                try journal.markProvisional(recordID, identity: initialIdentity, bytesWritten: 0)
+                try journal.markProvisional(recordID, identity: initialFileState.identity, bytesWritten: 0)
 
                 var written: UInt64 = 0
                 var hasher = SHA256()
@@ -402,10 +402,11 @@ final class ExtractionDestinationSession {
                 }
                 // FAT-family files may receive a new inode at sync. Accept the transition only
                 // when fstat on this still-open descriptor agrees with a no-follow fstatat.
-                let synchronizedIdentity = try Self.validatedFileIdentity(descriptor: descriptor, parent: parent,
+                let synchronizedFileState = try Self.validatedFileState(descriptor: descriptor, parent: parent,
                     leaf: leaf, rootDevice: rootInfo.st_dev, expectedSize: expectedByteCount,
                     path: path.value, operations: operations)
-                try journal.markSynchronized(recordID, identity: synchronizedIdentity, bytesWritten: written)
+                try journal.markSynchronized(recordID, identity: synchronizedFileState.identity,
+                                             bytesWritten: synchronizedFileState.byteCount)
                 let closeResult = operations.closeChecked(descriptor)
                 let closeError = closeResult == 0 ? 0 : errno
                 fileDescriptor = nil
@@ -415,12 +416,27 @@ final class ExtractionDestinationSession {
                                              isIndependentReadbackVerification: false)
             } catch {
                 if let stillOpen = fileDescriptor {
-                    do {
-                        let current = try Self.validatedFileIdentity(descriptor: stillOpen, parent: parent, leaf: leaf,
-                            rootDevice: rootInfo.st_dev, path: path.value, operations: operations)
-                        let written = journal.record(at: path)?.bytesWritten ?? 0
-                        try journal.markProvisional(recordID, identity: current, bytesWritten: written)
-                    } catch {
+                    let record = journal.record(at: path)
+                    let recordedBytes = record?.bytesWritten ?? 0
+                    if synchronizeFailurePath(descriptor: stillOpen, path: path, journal: journal,
+                                              recordedByteCount: recordedBytes) {
+                        do {
+                            let current = try Self.validatedFileState(descriptor: stillOpen, parent: parent,
+                                leaf: leaf, rootDevice: rootInfo.st_dev, expectedSize: recordedBytes,
+                                path: path.value, operations: operations)
+                            if let previous = record.flatMap({ Self.identity(from: $0.state) }),
+                               previous != current.identity {
+                                journal.recordDiagnostic("Failure-path synchronization confirmed an identity transition at \(path.value): device=\(previous.device), inode=\(previous.inode) to device=\(current.identity.device), inode=\(current.identity.inode); partial bytes=\(current.byteCount).")
+                            } else {
+                                journal.recordDiagnostic("Failure-path synchronization confirmed descriptor/path ownership at \(path.value); partial bytes=\(current.byteCount).")
+                            }
+                            try journal.markProvisional(recordID, identity: current.identity,
+                                                        bytesWritten: current.byteCount)
+                        } catch {
+                            journal.recordDiagnostic("Failure-path identity validation failed; ownership remains uncertain: \(String(describing: error))")
+                            try? journal.markUncertain(recordID)
+                        }
+                    } else {
                         try? journal.markUncertain(recordID)
                     }
                     let closeResult = operations.closeChecked(stillOpen)
@@ -434,6 +450,32 @@ final class ExtractionDestinationSession {
                 throw error
             }
         }
+    }
+
+    /// A failure path must flush the operation-owned descriptor even when the caller's
+    /// cancellation token is already cancelled. Repeated interruption is bounded so a
+    /// broken provider cannot hold cleanup forever.
+    private func synchronizeFailurePath(descriptor: Int32, path: ExtractionRelativePath,
+                                        journal: ExtractionOwnershipJournal,
+                                        recordedByteCount: UInt64) -> Bool {
+        journal.recordDiagnostic("Failure-path synchronization started for \(path.value); recorded partial bytes=\(recordedByteCount).")
+        var interruptedAttempts = 0
+        while interruptedAttempts < 16 {
+            let result = operations.synchronize(descriptor)
+            let syncError = result == 0 ? 0 : errno
+            if result == 0 {
+                journal.recordDiagnostic("Failure-path fsync succeeded after \(interruptedAttempts) EINTR retry(s).")
+                return true
+            }
+            if syncError == EINTR {
+                interruptedAttempts += 1
+                continue
+            }
+            journal.recordDiagnostic("Failure-path fsync failed with errno \(syncError); ownership identity was not refreshed.")
+            return false
+        }
+        journal.recordDiagnostic("Failure-path fsync remained interrupted after 16 attempts; ownership identity was not refreshed.")
+        return false
     }
 
     /// Exclusively creates and journals one inventory directory. Existing directories are never
@@ -518,6 +560,7 @@ final class ExtractionDestinationSession {
         var issueCount = 0
         func recordIssue(_ message: String) {
             issueCount += 1
+            journal.recordDiagnostic("Cleanup: \(message)")
             if issues.count < 64 { issues.append(String(message.prefix(512))) }
         }
         do {
@@ -608,8 +651,11 @@ final class ExtractionDestinationSession {
         }
         if issues.isEmpty { return .completed(removedPartialFileCount: removedFiles) }
         let remainingFiles = journal.snapshot().filter { $0.kind == .regularFile && $0.state != .removed && $0.state != .notCreated }.count
+        let recentDiagnostics = journal.diagnosticSnapshot().suffix(4).joined(separator: "; ")
+        let detail = issues.joined(separator: "; ")
+        let message = recentDiagnostics.isEmpty ? detail : "\(detail); ownership diagnostics: \(recentDiagnostics)"
         return .incomplete(removedPartialFileCount: removedFiles, remainingPartialFileCount: UInt64(remainingFiles),
-            message: issues.joined(separator: "; "))
+            message: String(decoding: message.utf8.prefix(8 * 1024), as: UTF8.self))
     }
 
     private func openOrCreateOwnedParent(_ components: [String], root: Int32, rootDevice: dev_t,
@@ -752,9 +798,10 @@ final class ExtractionDestinationSession {
         }
     }
 
-    private static func validatedFileIdentity(descriptor: Int32, parent: Int32, leaf: String, rootDevice: dev_t,
-                                              expectedSize: UInt64? = nil, path: String,
-                                              operations: ExtractionDestinationFileOperations) throws -> ExtractionOwnedIdentity {
+    private static func validatedFileState(descriptor: Int32, parent: Int32, leaf: String, rootDevice: dev_t,
+                                           expectedSize: UInt64? = nil, path: String,
+                                           operations: ExtractionDestinationFileOperations) throws
+        -> (identity: ExtractionOwnedIdentity, byteCount: UInt64) {
         guard isSafeComponent(leaf) else { throw ExtractionDestinationError.unsafePath(path) }
         var descriptorInfo = stat()
         let descriptorResult = operations.statDescriptor(descriptor, &descriptorInfo)
@@ -772,14 +819,18 @@ final class ExtractionDestinationSession {
               (entryInfo.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else {
             throw ExtractionDestinationError.cleanupIncomplete("Open file and no-follow directory entry do not prove the same owned regular file.")
         }
+        guard descriptorInfo.st_size >= 0, entryInfo.st_size >= 0,
+              descriptorInfo.st_size == entryInfo.st_size else {
+            throw ExtractionDestinationError.cleanupIncomplete("Open file and no-follow directory entry do not prove the same actual byte count.")
+        }
+        let actualByteCount = UInt64(descriptorInfo.st_size)
         if let expectedSize {
-            guard descriptorInfo.st_size >= 0, UInt64(descriptorInfo.st_size) == expectedSize,
-                  entryInfo.st_size >= 0, UInt64(entryInfo.st_size) == expectedSize else {
+            guard actualByteCount == expectedSize else {
                 throw ExtractionDestinationError.system(operation: "file size validation", relativePath: path,
-                    code: EIO, message: "Synchronized file size does not equal the declared logical size.")
+                    code: EIO, message: "Open file and no-follow entry sizes do not equal the expected byte count.")
             }
         }
-        return descriptorIdentity
+        return (descriptorIdentity, actualByteCount)
     }
 
     /// Reads the POSIX minimum allocation unit from the coordinated root descriptor.

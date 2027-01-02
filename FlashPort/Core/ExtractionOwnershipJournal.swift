@@ -57,6 +57,11 @@ final class ExtractionOwnershipJournal: @unchecked Sendable {
     private var indicesByPath: [String: Int] = [:]
     private var indicesByID: [UUID: Int] = [:]
     private var estimatedMetadataBytes: UInt64 = 0
+    private var diagnostics: [String] = []
+    private var diagnosticsOverflowRecorded = false
+
+    private static let maximumDiagnosticCount = 64
+    private static let maximumDiagnosticMessageBytes = 512
 
     init(limits: ExtractionResourceLimits = .standard, destinationSessionID: UUID? = nil) {
         self.limits = limits
@@ -66,6 +71,28 @@ final class ExtractionOwnershipJournal: @unchecked Sendable {
     func snapshot() -> [ExtractionOwnershipRecord] {
         lock.lock(); defer { lock.unlock() }
         return records.map(\.snapshot)
+    }
+
+    /// Keeps a bounded operation-local trail of ownership and cleanup evidence.
+    /// Diagnostic messages are capped at 512 UTF-8 bytes and 64 entries.
+    func recordDiagnostic(_ message: String) {
+        var boundedBytes = message.utf8.prefix(Self.maximumDiagnosticMessageBytes)
+        while String(bytes: boundedBytes, encoding: .utf8) == nil {
+            boundedBytes = boundedBytes.dropLast()
+        }
+        let boundedMessage = String(decoding: boundedBytes, as: UTF8.self)
+        lock.lock(); defer { lock.unlock() }
+        if diagnostics.count < Self.maximumDiagnosticCount {
+            diagnostics.append(boundedMessage)
+        } else if !diagnosticsOverflowRecorded {
+            diagnostics[Self.maximumDiagnosticCount - 1] = "Additional ownership diagnostics omitted at the bounded limit."
+            diagnosticsOverflowRecorded = true
+        }
+    }
+
+    func diagnosticSnapshot() -> [String] {
+        lock.lock(); defer { lock.unlock() }
+        return diagnostics
     }
 
     func record(at path: ExtractionRelativePath) -> ExtractionOwnershipRecord? {
