@@ -315,6 +315,44 @@ final class StreamingExtractionEngineTests: XCTestCase {
         source.invalidate(); destination.invalidate()
     }
 
+    func testDeterministicMidFileProgress() throws {
+        let payload = Data(repeating: 0x5a, count: 12_000)
+        let (source, inventory, _) = try makeSource(
+            files: [FileFixture(path: "alpha.bin", data: payload)],
+            maximumReadBytes: 4096)
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let destination = try destination(at: root)
+        defer { source.invalidate(); destination.invalidate() }
+
+        let extractionEngine = engine(
+            source: source,
+            inventory: inventory,
+            destination: destination,
+            clock: Clock(),
+            progressInterval: 0.1)
+
+        var snapshots: [ExtractionProgressSnapshot] = []
+        let result = try extractionEngine.run(
+            progress: { snapshots.append($0) })
+
+        XCTAssertEqual(result.outcome, .succeeded)
+        XCTAssertTrue(snapshots.contains {
+            $0.stage == .extracting &&
+            $0.processedBytes > 0 &&
+            $0.processedBytes < UInt64(payload.count) &&
+            $0.processedFiles == 0
+        }, "Expected progress before the first file completed")
+
+        let final = try XCTUnwrap(snapshots.last)
+        XCTAssertEqual(final.stage, .completed)
+        XCTAssertEqual(final.processedBytes, UInt64(payload.count))
+        XCTAssertEqual(final.processedFiles, 1)
+        XCTAssertEqual(
+            try Data(contentsOf: root.appendingPathComponent("alpha.bin")),
+            payload)
+    }
+
     func testProgressCallbackCanReenterDestinationAfterStreaming() throws {
         let payload = Data((0..<8000).map { UInt8($0 & 0xff) })
         let (source, inventory, _) = try makeSource(files: [FileFixture(path: "alpha.bin", data: payload)])
