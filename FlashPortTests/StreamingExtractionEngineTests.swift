@@ -497,7 +497,7 @@ final class StreamingExtractionEngineTests: XCTestCase {
         let engine = engine(source: source, inventory: inventory, destination: destination)
         var overlappingError: StreamingExtractionEngineError?
         let result = try engine.run(progress: { snapshot in
-            guard snapshot.stage == .succeeded, overlappingError == nil else { return }
+            guard snapshot.stage == .completed, overlappingError == nil else { return }
             do { _ = try engine.run() }
             catch let error as StreamingExtractionEngineError { overlappingError = error }
             catch { XCTFail("Unexpected nested execution error: \(error)") }
