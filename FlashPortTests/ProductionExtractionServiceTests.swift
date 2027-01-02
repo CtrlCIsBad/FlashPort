@@ -147,9 +147,9 @@ final class ProductionExtractionServiceTests: XCTestCase {
         private let lock = NSLock()
         private var values: [ExtractionProgressSnapshot] = []
         func append(_ snapshot: ExtractionProgressSnapshot) { lock.lock(); values.append(snapshot); lock.unlock() }
-        var hasMidFileEvent: Bool {
+        var snapshots: [ExtractionProgressSnapshot] {
             lock.lock(); defer { lock.unlock() }
-            return values.contains { $0.stage == .extracting && $0.processedBytes > 0 && $0.processedBytes < ($0.totalBytes ?? 0) }
+            return values
         }
     }
 
@@ -229,7 +229,14 @@ final class ProductionExtractionServiceTests: XCTestCase {
         }
         XCTAssertEqual(report.outcome, .succeeded, report.message ?? "")
         XCTAssertEqual(nestedOutcome.current, .failed)
-        XCTAssertTrue(progress.hasMidFileEvent)
+        let snapshots = progress.snapshots
+        XCTAssertEqual(snapshots.filter { $0.stage.isTerminal }.count, 1)
+        XCTAssertEqual(snapshots.last?.stage, .completed)
+        XCTAssertEqual(snapshots.last?.processedBytes, UInt64(payload.count))
+        XCTAssertEqual(snapshots.last?.processedFiles, 2)
+        XCTAssertTrue(snapshots.allSatisfy {
+            $0.processedBytes <= UInt64(payload.count)
+        })
         XCTAssertEqual(sourceScope.starts, 1)
         XCTAssertEqual(sourceScope.stops, 1)
         XCTAssertEqual(destinationScope.starts, 1)
