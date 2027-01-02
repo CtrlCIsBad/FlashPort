@@ -797,7 +797,7 @@ final class FlashPortViewModelTests: XCTestCase {
 
     func testPickerCallbacksAreBoundToTheirPresentationRequest() async throws {
         let service = ExtractionServiceStub { _, _, _, _, _ in Self.extractionReport(.succeeded) }
-        let viewModel = FlashPortViewModel(runner: Self.makeRunner(), extractionService: service)
+        let viewModel = FlashPortViewModel(runner: Self.makeRunner(), isoInspector: StubISOInspector(), extractionService: service)
         viewModel.openISOFilePicker()
         let firstRequest = try XCTUnwrap(viewModel.isoPickerRequestID)
         viewModel.handleISOPickerCancelled(requestID: UUID())
